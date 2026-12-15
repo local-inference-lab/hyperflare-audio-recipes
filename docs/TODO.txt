@@ -1,0 +1,1 @@
+- Add Qwen3-TTS recipe (CustomVoice, VoiceDesign, and Base zero-shot voice cloning) with GPU export and live `/v1/audio/speech` + `/v1/audio/voices` serving qualification.
