@@ -69,8 +69,9 @@ class Qwen3TtsConfig:
     codec_nothink_id: int
     codec_think_bos_id: int
     codec_think_eos_id: int
-    speakers: tuple[tuple[str, int], ...]
     languages: tuple[tuple[str, int], ...]
+    speaker_enc_dim: int
+    speaker_sample_rate: int
     code_predictor: CodePredictorConfig
     speech_decoder: SpeechDecoderConfig
 
@@ -85,9 +86,10 @@ class Qwen3TtsConfig:
         t = raw["talker_config"]
         cp = t["code_predictor_config"]
         dec = st["decoder_config"]
+        spk_cfg = raw.get("speaker_encoder_config") or {}
 
         return cls(
-            tts_model_type=raw.get("tts_model_type", "custom_voice"),
+            tts_model_type=raw.get("tts_model_type", "base"),
             hidden_size=int(t["hidden_size"]),
             intermediate_size=int(t["intermediate_size"]),
             num_hidden_layers=int(t["num_hidden_layers"]),
@@ -107,8 +109,9 @@ class Qwen3TtsConfig:
             codec_nothink_id=int(t["codec_nothink_id"]),
             codec_think_bos_id=int(t["codec_think_bos_id"]),
             codec_think_eos_id=int(t["codec_think_eos_id"]),
-            speakers=tuple((k, int(v)) for k, v in t.get("spk_id", {}).items()),
             languages=tuple((k, int(v)) for k, v in t.get("codec_language_id", {}).items()),
+            speaker_enc_dim=int(spk_cfg.get("enc_dim", t["hidden_size"])),
+            speaker_sample_rate=int(spk_cfg.get("sample_rate", st["output_sample_rate"])),
             code_predictor=CodePredictorConfig(
                 hidden_size=int(cp["hidden_size"]),
                 intermediate_size=int(cp["intermediate_size"]),

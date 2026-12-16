@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preparation bootstrap for single-GPU Qwen3-TTS-12Hz-0.6B-CustomVoice cores."""
+"""Preparation bootstrap for single-GPU Qwen3-TTS-12Hz-0.6B-Base cores."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from ignition.preparation.execution import GraphSignature, OutputReadback
 from ignition.preparation.model import PreparedModel
 
 from .config import Qwen3TtsConfig
-from .model import SpeechTokenizer12HzDecoder, TalkerModel, _build_rope_cache
-from .recipe import CUSTOM_VOICES, LANGUAGES, PAGE_TOKENS, RECIPE, Qwen3TtsParameters
+from .model import SpeakerEncoder, SpeechTokenizer12HzDecoder, TalkerModel, _build_rope_cache
+from .recipe import LANGUAGES, MAX_REF_AUDIO_SAMPLES, PAGE_TOKENS, RECIPE, Qwen3TtsParameters
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ def prepare(
     progress=None,
     core_storage: Any = None,
 ) -> PreparedModel:
-    """Load Qwen3-TTS-12Hz-0.6B-CustomVoice, capture CUDA graphs, and return a PreparedModel."""
+    """Load Qwen3-TTS-12Hz-0.6B-Base, capture CUDA graphs, and return a PreparedModel."""
     del progress
     config = config or PreparationConfig()
     snap = Path(snapshot)
@@ -88,16 +88,23 @@ def prepare(
     talker.load_weights(snap / "model.safetensors")
     talker = talker.to(device=device, dtype=torch.bfloat16).eval()
 
+    speaker_encoder = SpeakerEncoder(enc_dim=cfg.speaker_enc_dim, sample_rate=cfg.speaker_sample_rate)
+    speaker_encoder.load_weights(snap / "model.safetensors")
+    speaker_encoder = speaker_encoder.to(device=device, dtype=torch.bfloat16).eval()
+    # Keep fixed STFT/mel filterbank buffers in float32 for accurate spectral extraction.
+    speaker_encoder.dft_cos = speaker_encoder.dft_cos.float()
+    speaker_encoder.dft_sin = speaker_encoder.dft_sin.float()
+    speaker_encoder.mel_basis = speaker_encoder.mel_basis.float()
+
     decoder = SpeechTokenizer12HzDecoder(cfg.speech_decoder)
     decoder.load_weights(snap / "speech_tokenizer" / "model.safetensors")
     decoder = decoder.to(device=device, dtype=torch.float32).eval()
 
-    # Precomputed RoPE caches and speaker/language lookup tables on device.
+    # Precomputed RoPE caches and language lookup table on device.
     cos, sin = _build_rope_cache(max_ctx + 64, cfg.head_dim, cfg.rope_theta, device, torch.bfloat16)
     cp_cos, cp_sin = _build_rope_cache(
         32, cfg.code_predictor.head_dim, cfg.code_predictor.rope_theta, device, torch.bfloat16
     )
-    speaker_ids = torch.tensor([sid for _, sid in cfg.speakers], device=device, dtype=torch.long)
     language_ids = torch.tensor([lid for _, lid in cfg.languages], device=device, dtype=torch.long)
     with torch.no_grad():
         role_emb = talker.text_projection(
@@ -139,10 +146,20 @@ def prepare(
     query_lengths = torch.ones(max_active, device=device, dtype=torch.int32)
     sample_enabled = torch.ones(max_active, device=device, dtype=torch.int32)
     token_ids = torch.zeros(prefill_chunk, device=device, dtype=torch.int32)
-    voice_indices = torch.zeros(max_active, device=device, dtype=torch.int32)
     language_indices = torch.zeros(max_active, device=device, dtype=torch.int32)
+    audio_feature_slots = torch.zeros(max_active, device=device, dtype=torch.int32)
     page_tables = torch.zeros((max_active, max_ctx // PAGE_TOKENS), device=device, dtype=torch.int32)
     request_pending_token = req_state.pending_token
+
+    # Reference audio encoder inputs and persistent speaker feature arena.
+    feature_slots = max_active
+    audio_tensor = torch.zeros((1, 1, MAX_REF_AUDIO_SAMPLES), device=device, dtype=torch.float32)
+    audio_length = torch.full((1,), cfg.speaker_sample_rate, device=device, dtype=torch.int32)
+    audio_feature_slot = torch.zeros(1, device=device, dtype=torch.int32)
+    audio_slot = torch.zeros(1, device=device, dtype=torch.int32)
+    audio_generation = torch.zeros(1, device=device, dtype=torch.int64)
+    audio_live_rows = torch.ones(1, device=device, dtype=torch.int32)
+    audio_features = torch.zeros((feature_slots, cfg.speaker_enc_dim), device=device, dtype=torch.bfloat16)
 
     # Audio output readback buffer [B, C, S] = [1, 1, 1920] float32.
     audio_pcm = torch.zeros((max_active, 1, samples_per_step), device=device, dtype=torch.float32)
@@ -226,6 +243,23 @@ def prepare(
         kv_v.zero_()
         audio_pcm.zero_()
 
+    prepared_audio_completion = PreparedCompletion(
+        req_state,
+        audio_slot,
+        audio_generation,
+        audio_live_rows,
+        completion,
+        frame_index,
+        submission_sequence,
+    )
+    prepared_audio_completion.prepare()
+
+    def run_audio_encode() -> None:
+        emb = speaker_encoder(audio_tensor, audio_length)  # [1, 1024] bf16
+        slot = audio_feature_slot[0:1].long().clamp(0, feature_slots - 1)
+        audio_features.index_copy_(0, slot, emb)
+        prepared_audio_completion()
+
     def run_prefill() -> None:
         # Build Qwen3-TTS 10-token dual-track prefill sequence and stash trailing text tokens.
         t_ids = token_ids.clamp(0, cfg.text_vocab_size - 1).long()  # [64]
@@ -246,9 +280,9 @@ def prepare(
             torch.where(n_tok == prefill_chunk, torch.full((1,), 151673, device=device, dtype=torch.long), torch.full((1,), 151671, device=device, dtype=torch.long))
         )
 
-        v_idx = voice_indices[0:1].clamp(0, len(cfg.speakers) - 1).long()
+        a_slot = audio_feature_slots[0:1].long().clamp(0, feature_slots - 1)
         l_idx = language_indices[0:1].clamp(0, len(cfg.languages) - 1).long()
-        spk_emb = talker.codec_embedding(speaker_ids.index_select(0, v_idx)).view(1, 1, -1)
+        spk_emb = audio_features.index_select(0, a_slot).view(1, 1, -1)
         lang_emb = talker.codec_embedding(language_ids.index_select(0, l_idx)).view(1, 1, -1)
         first_text_emb = talker.text_projection(talker.text_embedding(t_ids[0:1])).view(1, 1, -1)
 
@@ -328,8 +362,13 @@ def prepare(
         "query_lengths": query_lengths,
         "sample_enabled": sample_enabled,
         "token_ids": token_ids,
-        "voice_indices": voice_indices,
         "language_indices": language_indices,
+        "audio_feature_slots": audio_feature_slots,
+        "audio_tensor": audio_tensor,
+        "audio_length": audio_length,
+        "audio_feature_slot": audio_feature_slot,
+        "audio_slot": audio_slot,
+        "audio_generation": audio_generation,
         "page_tables": page_tables,
         "state_pool": state_pool,
         "kv_pages": kv_pages,
@@ -338,6 +377,13 @@ def prepare(
     }
 
     init_inputs = ("row_slot_ids", "row_generations", "live_rows", *admit_map.keys())
+    audio_encode_inputs = (
+        "audio_slot",
+        "audio_generation",
+        "audio_feature_slot",
+        "audio_length",
+        "audio_tensor",
+    )
     prefill_inputs = (
         "row_slot_ids",
         "row_generations",
@@ -345,8 +391,8 @@ def prepare(
         "query_lengths",
         "sample_enabled",
         "token_ids",
-        "voice_indices",
         "language_indices",
+        "audio_feature_slots",
         "page_tables",
     )
     decode_inputs = (
@@ -363,6 +409,12 @@ def prepare(
         "restore": GraphSignature(kind="restore", batch_capacity=max_active, token_capacity=1, inputs=init_inputs),
         "snapshot": GraphSignature(kind="snapshot", batch_capacity=max_active, token_capacity=1, inputs=("row_slot_ids", "row_generations", "live_rows")),
         "resume": GraphSignature(kind="resume", batch_capacity=max_active, token_capacity=1, inputs=("row_slot_ids", "row_generations", "live_rows"), output_bindings=audio_rb),
+        "audio_encode": GraphSignature(
+            kind="audio_encode",
+            batch_capacity=1,
+            token_capacity=1,
+            inputs=audio_encode_inputs,
+        ),
         "prefill_64": GraphSignature(
             kind="prefill",
             batch_capacity=max_active,
@@ -402,6 +454,7 @@ def prepare(
             ("restore", run_init),
             ("snapshot", run_snapshot),
             ("resume", run_decode),
+            ("audio_encode", run_audio_encode),
             ("prefill_64", run_prefill),
             ("decode_1", run_decode),
         ):
@@ -416,6 +469,7 @@ def prepare(
             graphs_map[name] = g
 
     inputs_map = {kind: c.text_inputs(kind) for kind in ("init", "restore", "snapshot", "resume", "prefill", "decode")}
+    inputs_map["audio_encode"] = c.audio_encode_inputs(audio_encode_inputs)
     continuation = c.state_view("state_pool", 64 * 8)
     pending = c.state_view("request_pending_token", 8)
     audio_out_prefill = [dict(buffer="audio_pcm", kind=p.AUDIO_PCM_F32, rate_hz=24000, default_variant=False)]
@@ -438,6 +492,13 @@ def prepare(
         page_tables=[dict(buffer="page_tables", page_offset=0)],
         regions=regions,
         graphs=graphs,
+        audio_input=dict(
+            feature_slots=feature_slots,
+            sample_rate=cfg.speaker_sample_rate,
+            channels=1,
+            max_samples=MAX_REF_AUDIO_SAMPLES,
+            supports_ref_text=False,
+        ),
         frontend=dict(
             tools=None,
             reasoning=None,
@@ -450,8 +511,6 @@ def prepare(
             prefix_boundary=None,
             image_tokens=None,
             speech=c.speech_frontend(
-                voices=CUSTOM_VOICES,
-                default_voice="vivian",
                 languages=LANGUAGES,
                 default_language="english",
                 supports_instructions=False,
@@ -460,9 +519,9 @@ def prepare(
     )
 
     server_config = {
-        "model_id": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        "model_id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
         "served_names": [RECIPE.served_model_name],
-        "identity": hashlib.sha256(b"qwen3-tts-12hz-0.6b-custom-voice").hexdigest(),
+        "identity": hashlib.sha256(b"qwen3-tts-12hz-0.6b-base").hexdigest(),
         "model_contract": model_contract,
         "max_sequence_tokens": max_ctx,
         "prefill_chunk_size": prefill_chunk,
@@ -505,6 +564,7 @@ def prepare(
         session=_Session(),
         resources=(
             talker,
+            speaker_encoder,
             decoder,
             req_state,
             admit_bufs,
@@ -512,8 +572,11 @@ def prepare(
             prepared_admission,
             prepared_sampling,
             prepared_snapshot,
+            prepared_audio_completion,
             kv_k,
             kv_v,
+            audio_features,
+            audio_live_rows,
             pos_cursor,
             decode_step,
             trailing_text_ids,
@@ -525,7 +588,6 @@ def prepare(
             sin,
             cp_cos,
             cp_sin,
-            speaker_ids,
             language_ids,
             role_emb,
             tts_pad_embed,

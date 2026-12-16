@@ -465,3 +465,222 @@ class SpeechTokenizer12HzDecoder(nn.Module):
         for layer in self.decoder:
             x = layer(x)
         return torch.tanh(x)
+
+
+def _slaney_mel_filterbank(
+    sample_rate: int = 24_000,
+    n_fft: int = 1024,
+    n_mels: int = 128,
+    fmin: float = 0.0,
+    fmax: float = 12_000.0,
+) -> torch.Tensor:
+    """Exact Slaney mel filterbank [n_mels, n_fft // 2 + 1] matching librosa.filters.mel."""
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+
+    def hz_to_mel(hz: float) -> float:
+        if hz >= min_log_hz:
+            return min_log_mel + math.log(hz / min_log_hz) / logstep
+        return hz / f_sp
+
+    def mel_to_hz(mel: torch.Tensor) -> torch.Tensor:
+        return torch.where(
+            mel >= min_log_mel,
+            min_log_hz * torch.exp(logstep * (mel - min_log_mel)),
+            f_sp * mel,
+        )
+
+    mels = torch.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2, dtype=torch.float64)
+    mel_f = mel_to_hz(mels)
+    fft_freqs = torch.linspace(0.0, sample_rate / 2.0, n_fft // 2 + 1, dtype=torch.float64)
+    fdiff = mel_f[1:] - mel_f[:-1]
+    ramps = mel_f.unsqueeze(1) - fft_freqs.unsqueeze(0)
+    weights = torch.zeros((n_mels, n_fft // 2 + 1), dtype=torch.float64)
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = torch.clamp(torch.minimum(lower, upper), min=0.0)
+    enorm = 2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels])
+    weights *= enorm.unsqueeze(1)
+    return weights.to(torch.float32)
+
+
+class _ReflectConv1d(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int, dilation: int = 1):
+        super().__init__()
+        self.pad = (kernel_size - 1) * dilation // 2
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel_size, dilation=dilation)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.pad > 0:
+            x = F.pad(x, (self.pad, self.pad), mode="reflect")
+        return self.conv(x)
+
+
+class _TimeDelayNetBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, kernel_size: int, dilation: int = 1):
+        super().__init__()
+        self.pad = (kernel_size - 1) * dilation // 2
+        self.conv = nn.Conv1d(in_ch, out_ch, kernel_size, dilation=dilation)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.pad > 0:
+            x = F.pad(x, (self.pad, self.pad), mode="reflect")
+        return F.relu(self.conv(x))
+
+
+class _Res2NetBlock(nn.Module):
+    def __init__(self, channels: int, kernel_size: int, dilation: int, scale: int = 8):
+        super().__init__()
+        self.scale = scale
+        width = channels // scale
+        self.blocks = nn.ModuleList(
+            [_TimeDelayNetBlock(width, width, kernel_size, dilation) for _ in range(scale - 1)]
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        chunks = x.chunk(self.scale, dim=1)
+        outputs = [chunks[0]]
+        for i in range(1, self.scale):
+            inp = chunks[i] if i == 1 else chunks[i] + outputs[-1]
+            outputs.append(self.blocks[i - 1](inp))
+        return torch.cat(outputs, dim=1)
+
+
+class _SqueezeExcitationBlock(nn.Module):
+    def __init__(self, channels: int, se_channels: int):
+        super().__init__()
+        self.conv1 = nn.Conv1d(channels, se_channels, 1)
+        self.conv2 = nn.Conv1d(se_channels, channels, 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        denom = mask.sum(dim=2, keepdim=True).clamp(min=1.0)
+        mean = (x * mask).sum(dim=2, keepdim=True) / denom
+        w = torch.sigmoid(self.conv2(F.relu(self.conv1(mean))))
+        return x * w
+
+
+class _SERes2NetBlock(nn.Module):
+    def __init__(self, channels: int, kernel_size: int, dilation: int, scale: int = 8, se_channels: int = 128):
+        super().__init__()
+        self.tdnn1 = _TimeDelayNetBlock(channels, channels, 1, 1)
+        self.res2net_block = _Res2NetBlock(channels, kernel_size, dilation, scale)
+        self.tdnn2 = _TimeDelayNetBlock(channels, channels, 1, 1)
+        self.se_block = _SqueezeExcitationBlock(channels, se_channels)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x = self.tdnn1(x)
+        x = self.res2net_block(x)
+        x = self.tdnn2(x)
+        x = self.se_block(x, mask)
+        return (x + residual) * mask
+
+
+class _AttentiveStatisticsPooling(nn.Module):
+    def __init__(self, channels: int, attention_channels: int = 128):
+        super().__init__()
+        self.tdnn = _TimeDelayNetBlock(channels * 3, attention_channels, 1, 1)
+        self.conv = nn.Conv1d(attention_channels, channels, 1)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        denom = mask.sum(dim=2, keepdim=True).clamp(min=1.0)
+        mean = (x * mask).sum(dim=2, keepdim=True) / denom
+        var = (((x - mean) * mask).pow(2)).sum(dim=2, keepdim=True) / denom
+        std = torch.sqrt(var.clamp(min=1e-12))
+        attn_in = torch.cat([x, mean.expand_as(x), std.expand_as(x)], dim=1)
+        attn = self.conv(torch.tanh(self.tdnn(attn_in)))
+        attn = attn.masked_fill(mask == 0, -1e9)
+        weights = F.softmax(attn, dim=2)
+        w_mean = (weights * x).sum(dim=2, keepdim=True)
+        w_var = (weights * (x - w_mean).pow(2)).sum(dim=2, keepdim=True)
+        w_std = torch.sqrt(w_var.clamp(min=1e-12))
+        return torch.cat([w_mean, w_std], dim=1)
+
+
+class SpeakerEncoder(nn.Module):
+    """ECAPA-TDNN reference-audio speaker encoder from Qwen3-TTS-12Hz-Base.
+
+    Computes a 128-bin Slaney log-mel spectrogram via static Hann-windowed DFT
+    Conv1d kernels (zero cuFFT workspace; CUDA-graph-safe) and pools valid frames
+    up to `audio_length` into a [B, enc_dim] speaker embedding.
+    """
+
+    def __init__(self, enc_dim: int = 1024, sample_rate: int = 24_000):
+        super().__init__()
+        self.enc_dim = enc_dim
+        self.sample_rate = sample_rate
+        self.n_fft = 1024
+        self.hop_size = 256
+        self.n_mels = 128
+
+        # Precompute Hann-windowed real/imag DFT basis [513, 1, 1024] and Slaney mel basis [128, 513].
+        window = torch.hann_window(self.n_fft, periodic=True, dtype=torch.float64)
+        n = torch.arange(self.n_fft, dtype=torch.float64)
+        k = torch.arange(self.n_fft // 2 + 1, dtype=torch.float64).unsqueeze(1)
+        angles = 2.0 * math.pi * k * n.unsqueeze(0) / self.n_fft
+        dft_cos = (torch.cos(angles) * window.unsqueeze(0)).unsqueeze(1).to(torch.float32)
+        dft_sin = (-torch.sin(angles) * window.unsqueeze(0)).unsqueeze(1).to(torch.float32)
+        self.register_buffer("dft_cos", dft_cos, persistent=False)
+        self.register_buffer("dft_sin", dft_sin, persistent=False)
+        self.register_buffer(
+            "mel_basis",
+            _slaney_mel_filterbank(sample_rate, self.n_fft, self.n_mels, 0.0, sample_rate / 2.0),
+            persistent=False,
+        )
+
+        self.blocks = nn.ModuleList(
+            [
+                _TimeDelayNetBlock(128, 512, kernel_size=5, dilation=1),
+                _SERes2NetBlock(512, kernel_size=3, dilation=2, scale=8, se_channels=128),
+                _SERes2NetBlock(512, kernel_size=3, dilation=3, scale=8, se_channels=128),
+                _SERes2NetBlock(512, kernel_size=3, dilation=4, scale=8, se_channels=128),
+            ]
+        )
+        self.mfa = _TimeDelayNetBlock(1536, 1536, kernel_size=1, dilation=1)
+        self.asp = _AttentiveStatisticsPooling(1536, attention_channels=128)
+        self.fc = nn.Conv1d(3072, enc_dim, kernel_size=1)
+
+    def load_weights(self, safetensors_path: str | Path) -> None:
+        with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
+            sd = {
+                k[len("speaker_encoder.") :]: f.get_tensor(k)
+                for k in f.keys()
+                if k.startswith("speaker_encoder.")
+            }
+        missing, unexpected = self.load_state_dict(sd, strict=False)
+        missing = [m for m in missing if m not in ("dft_cos", "dft_sin", "mel_basis")]
+        assert not missing and not unexpected, f"missing={missing}, unexpected={unexpected}"
+
+    @torch.no_grad()
+    def mel_spectrogram(self, pcm: torch.Tensor) -> torch.Tensor:
+        """Compute [B, 128, T_mel] float32 log-mel spectrogram from [B, 1, S] float32 PCM."""
+        pad = (self.n_fft - self.hop_size) // 2
+        x = F.pad(pcm.float(), (pad, pad), mode="reflect")
+        real = F.conv1d(x, self.dft_cos, stride=self.hop_size)
+        imag = F.conv1d(x, self.dft_sin, stride=self.hop_size)
+        mag = torch.sqrt(real * real + imag * imag + 1e-9)
+        mel = torch.matmul(self.mel_basis, mag)
+        return torch.log(mel.clamp(min=1e-5))
+
+    @torch.no_grad()
+    def forward(self, pcm: torch.Tensor, audio_length: torch.Tensor) -> torch.Tensor:
+        """Encode [B, 1, S_max] float32 PCM (valid up to `audio_length`) -> [B, enc_dim]."""
+        mel = self.mel_spectrogram(pcm)  # [B, 128, T_mel] float32
+        t_mel = mel.shape[2]
+        valid_frames = (audio_length.long() // self.hop_size).clamp(min=1, max=t_mel)
+        t_idx = torch.arange(t_mel, device=pcm.device).view(1, 1, t_mel)
+        dtype = self.fc.weight.dtype
+        mask = (t_idx < valid_frames.view(-1, 1, 1)).to(dtype)
+
+        x = mel.to(dtype) * mask
+        h0 = self.blocks[0](x) * mask
+        h1 = self.blocks[1](h0, mask)
+        h2 = self.blocks[2](h1, mask)
+        h3 = self.blocks[3](h2, mask)
+        cat = torch.cat([h1, h2, h3], dim=1)
+        mfa_out = self.mfa(cat) * mask
+        pooled = self.asp(mfa_out, mask)
+        return self.fc(pooled).squeeze(-1)

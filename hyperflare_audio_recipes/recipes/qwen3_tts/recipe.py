@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Qwen3-TTS-12Hz-0.6B-CustomVoice recipe declaration.
+"""Qwen3-TTS-12Hz-0.6B-Base recipe declaration.
 
 Imports no GPU or PyTorch modules so CLI help, resolution, and memory planning
 run offline without a CUDA runtime.
@@ -20,18 +20,9 @@ from hyperflare_audio_recipes.parameters import AudioStreamSpec
 STREAM_SPEC = AudioStreamSpec(sample_rate=24_000, channels=1, samples_per_step=1_920)
 PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 4_096
+MAX_REF_AUDIO_SECONDS = 10
+MAX_REF_AUDIO_SAMPLES = STREAM_SPEC.sample_rate * MAX_REF_AUDIO_SECONDS
 
-CUSTOM_VOICES = (
-    "serena",
-    "vivian",
-    "uncle_fu",
-    "ryan",
-    "aiden",
-    "ono_anna",
-    "sohee",
-    "eric",
-    "dylan",
-)
 LANGUAGES = (
     "chinese",
     "english",
@@ -43,18 +34,16 @@ LANGUAGES = (
     "korean",
     "french",
     "russian",
-    "beijing_dialect",
-    "sichuan_dialect",
 )
 
-# Exact safetensors bytes in Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice (~1.83 GiB talker + 0.65 GiB tokenizer).
+# Exact safetensors bytes in Qwen/Qwen3-TTS-12Hz-0.6B-Base (~1.83 GiB talker + speaker encoder + 0.65 GiB tokenizer).
 _STORED_BYTES = 2_498_000_000
-_DEVICE_BYTES = 2_300_000_000
+_DEVICE_BYTES = 2_350_000_000
 
 
 @dataclass(frozen=True)
 class Qwen3TtsParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Qwen3-TTS-12Hz-0.6B-CustomVoice."""
+    """Preparation parameters for single-GPU Qwen3-TTS-12Hz-0.6B-Base."""
 
 
 def prepare(
@@ -83,8 +72,8 @@ def usage(prepared):
 
 
 RECIPE = Recipe(
-    name="qwen3_tts_0b6_custom_voice",
-    served_model_name="Qwen3-TTS-12Hz-0.6B-CustomVoice",
+    name="qwen3_tts_0b6_base",
+    served_model_name="Qwen3-TTS-12Hz-0.6B-Base",
     prepare=prepare,
     usage=usage,
     sampling_defaults=SamplingDefaults(
@@ -95,8 +84,8 @@ RECIPE = Recipe(
     ),
     checkpoints=(
         Checkpoint(
-            alias="qwen3-tts-0.6b-custom-voice",
-            repository="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+            alias="qwen3-tts-0.6b-base",
+            repository="Qwen/Qwen3-TTS-12Hz-0.6B-Base",
             revision="main",
             architecture="Qwen3TTSForConditionalGeneration",
             stored_bytes=_STORED_BYTES,
