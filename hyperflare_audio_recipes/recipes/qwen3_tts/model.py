@@ -9,9 +9,10 @@ import math
 from pathlib import Path
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from ignition.preparation.rebuild_manifest import declare_module_buffers
 from safetensors import safe_open
+from torch import nn
 
 from .config import CodePredictorConfig, Qwen3TtsConfig, SpeechDecoderConfig
 
@@ -240,7 +241,7 @@ class TalkerModel(nn.Module):
     def load_weights(self, safetensors_path: str | Path) -> None:
         sd = {}
         with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
-            for k in f.keys():
+            for k in f.keys():  # noqa: SIM118
                 t = f.get_tensor(k)
                 if k.startswith("talker.model."):
                     sd[k[len("talker.model.") :]] = t
@@ -403,6 +404,9 @@ class SpeechTokenizer12HzDecoder(nn.Module):
         dec_layers.append(SnakeBeta(dim))
         dec_layers.append(CausalConv1d(dim, 1, kernel_size=7))
         self.decoder = nn.ModuleList(dec_layers)
+        dec_cos, dec_sin = _build_rope_cache(64, cfg.head_dim, cfg.rope_theta, torch.device("cpu"), torch.float32)
+        self.register_buffer("rope_cos", dec_cos, persistent=False)
+        self.register_buffer("rope_sin", dec_sin, persistent=False)
 
     def load_weights(self, safetensors_path: str | Path) -> None:
         with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
@@ -419,7 +423,7 @@ class SpeechTokenizer12HzDecoder(nn.Module):
             self.rvq_rest_out.weight.data.copy_(f.get_tensor("decoder.quantizer.rvq_rest.output_proj.weight"))
 
             sd = {}
-            for k in f.keys():
+            for k in f.keys():  # noqa: SIM118
                 if not k.startswith("decoder.") or k.startswith("decoder.quantizer."):
                     continue
                 sub = k[len("decoder.") :]
@@ -437,7 +441,7 @@ class SpeechTokenizer12HzDecoder(nn.Module):
                 else:
                     sd[sub] = f.get_tensor(k)
             missing, unexpected = self.load_state_dict(sd, strict=False)
-            missing = [m for m in missing if not m.startswith("rvq_")]
+            missing = [m for m in missing if not m.startswith("rvq_") and not m.startswith("rope_")]
             assert not missing and not unexpected, f"missing={missing}, unexpected={unexpected}"
 
     @torch.no_grad()
@@ -456,7 +460,11 @@ class SpeechTokenizer12HzDecoder(nn.Module):
             x = x * valid_mask
         x = self.pre_conv(x).transpose(1, 2)  # [B, T, 1024]
         x = self.pre_in(x)
-        cos, sin = _build_rope_cache(x.shape[1], self.cfg.head_dim, self.cfg.rope_theta, x.device, x.dtype)
+        seqlen = x.shape[1]
+        if seqlen <= self.rope_cos.shape[0] and self.rope_cos.device == x.device and self.rope_cos.dtype == x.dtype:
+            cos, sin = self.rope_cos[:seqlen], self.rope_sin[:seqlen]
+        else:
+            cos, sin = _build_rope_cache(seqlen, self.cfg.head_dim, self.cfg.rope_theta, x.device, x.dtype)
         for layer in self.pre_layers:
             x = layer(x, cos, sin)
         x = self.pre_out(self.pre_norm(x)).transpose(1, 2)  # [B, 1024, T]
@@ -465,6 +473,12 @@ class SpeechTokenizer12HzDecoder(nn.Module):
         for layer in self.decoder:
             x = layer(x)
         return torch.tanh(x)
+
+
+declare_module_buffers(
+    f"{SpeechTokenizer12HzDecoder.__module__}.{SpeechTokenizer12HzDecoder.__qualname__}",
+    ("rvq_first_codebook", "rvq_rest_codebooks"),
+)
 
 
 def _slaney_mel_filterbank(
@@ -647,7 +661,7 @@ class SpeakerEncoder(nn.Module):
         with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
             sd = {
                 k[len("speaker_encoder.") :]: f.get_tensor(k)
-                for k in f.keys()
+                for k in f.keys()  # noqa: SIM118
                 if k.startswith("speaker_encoder.")
             }
         missing, unexpected = self.load_state_dict(sd, strict=False)
