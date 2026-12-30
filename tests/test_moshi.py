@@ -49,6 +49,65 @@ def test_moshi_recipe_registration_and_parameter_validation():
         MoshiParameters(quantization="int4")
 
 
+def test_moshi_preparation_config_and_tokenizer_conversion():
+    """Verify PreparationConfig bounds and offline SentencePiece `.model` -> `tokenizer.json` conversion."""
+    torch = pytest.importorskip("torch")
+    from hyperflare_audio_recipes.recipes.moshi.bootstrap import (
+        PreparationConfig,
+        runtime_assets,
+    )
+    from hyperflare_audio_recipes.recipes.moshi.lm import seeded_topk_sample
+
+    cfg = PreparationConfig()
+    assert cfg.max_active == 1
+    assert cfg.max_context == 3_008
+    with pytest.raises(ValueError):
+        PreparationConfig(max_active=2)
+    with pytest.raises(ValueError):
+        PreparationConfig(max_context=128)
+
+    # Deterministic SplitMix64 Gumbel-top-k sampler reproducibility & greedy fallback.
+    logits = torch.tensor([[1.0, 4.0, 2.0, -1.0], [0.5, -0.5, 3.5, 1.5]], dtype=torch.float32)
+    seeds = torch.tensor([12345, 67890], dtype=torch.uint64)
+    steps = torch.tensor([7, 7], dtype=torch.uint64)
+    s1 = seeded_topk_sample(
+        logits,
+        seed_u64=seeds,
+        step_counter_u64=steps,
+        codebook_idx=3,
+        temperature=torch.tensor([0.8, 0.8]),
+        top_k=torch.tensor([2, 2], dtype=torch.int32),
+    )
+    s2 = seeded_topk_sample(
+        logits,
+        seed_u64=seeds,
+        step_counter_u64=steps,
+        codebook_idx=3,
+        temperature=torch.tensor([0.8, 0.8]),
+        top_k=torch.tensor([2, 2], dtype=torch.int32),
+    )
+    assert torch.equal(s1, s2)
+    greedy = seeded_topk_sample(
+        logits,
+        seed_u64=seeds,
+        step_counter_u64=steps,
+        codebook_idx=3,
+        temperature=torch.tensor([0.0, 0.8]),
+        top_k=torch.tensor([250, 1], dtype=torch.int32),
+    )
+    assert greedy.tolist() == [1, 2]
+
+    if MOSHI_SNAPSHOT.is_dir():
+        from tokenizers import Tokenizer
+
+        assets = runtime_assets(MOSHI_SNAPSHOT)
+        tok = Tokenizer.from_str(assets["tokenizer"]["text"])
+        assert tok.get_vocab_size() == 32_000
+        ids = tok.encode("Hello, how can I help you today?", add_special_tokens=False).ids
+        assert ids == [11725, 261, 452, 314, 293, 618, 304, 1497, 330]
+        assert tok.decode(ids) == "Hello, how can I help you today?"
+
+
 def test_moshi_synthetic_inactive_row_isolation_cpu():
     """Verify inactive batch rows perform zero state mutation across Mimi and MoshiLM."""
     torch = pytest.importorskip("torch")

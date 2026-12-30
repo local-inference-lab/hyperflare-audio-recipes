@@ -3,9 +3,11 @@
 
 """Pure-PyTorch CUDA-graph-capturable Moshi Temporal + Depth Transformer LM.
 
-Executes the 32-layer 4,096-dim causal RoPE Temporal Transformer and the 8-step
-unrolled 6-layer 1,024-dim intra-frame DepFormer with zero Python control flow
-or host-device synchronization, preserving inactive batch rows (`active_mask`).
+Executes the 32-layer 4,096-dim causal RoPE Temporal Transformer (in checkpoint
+BF16 or online `b12x` blockscaled MXFP8) and the 8-step unrolled 6-layer
+1,024-dim intra-frame DepFormer with zero Python control flow or host-device
+synchronization, preserving inactive batch rows (`active_mask`) and deterministic
+request-seeded audio codebook sampling.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 from safetensors import safe_open
@@ -59,14 +62,86 @@ class ZeroSafeEmbedding(nn.Module):
         return torch.where(is_zero, torch.zeros_like(out), out)
 
 
+class MoshiMxfp8Linear(nn.Module):
+    """Blockscaled `b12x` MXFP8 linear projection storing `values` and `scale_mma` as module buffers."""
+
+    def __init__(
+        self,
+        values: torch.Tensor,
+        scale_mma: torch.Tensor,
+        in_features: int,
+        padded_in_features: int,
+        out_features: int,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.padded_in_features = padded_in_features
+        self.out_features = out_features
+        self.register_buffer("values", values)
+        self.register_buffer("scale_mma", scale_mma)
+        self._packed_cache: Any = None
+        self._packed_ptrs: tuple[int, int] | None = None
+
+    def _packed(self) -> Any:
+        ptrs = (self.values.data_ptr(), self.scale_mma.data_ptr())
+        if self._packed_cache is None or self._packed_ptrs != ptrs:
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+            from b12x.quantization.mxfp8 import MXFP8Rows
+
+            self._packed_cache = MXFP8LinearWeight(
+                MXFP8Rows(values=self.values, scale_rows=None, scale_mma=self.scale_mma),
+                self.in_features,
+                self.padded_in_features,
+                self.out_features,
+            )
+            self._packed_ptrs = ptrs
+        return self._packed_cache
+
+    @classmethod
+    def from_bf16_weight(
+        cls,
+        weight_bf16_cuda: torch.Tensor,
+        *,
+        allocate: Callable[..., torch.Tensor] | None = None,
+    ) -> tuple[MoshiMxfp8Linear, int]:
+        """Quantize a 2D BF16 CUDA projection online into MXFP8 buffers."""
+        from b12x.quantization.mxfp8 import quantize_mxfp8_rows_torch
+
+        if weight_bf16_cuda.ndim != 2 or weight_bf16_cuda.dtype != torch.bfloat16:
+            raise ValueError("MXFP8 conversion expects a 2D BF16 tensor")
+        rows, cols = weight_bf16_cuda.shape
+        padded = ((cols + 127) // 128) * 128
+        src = weight_bf16_cuda if cols == padded else F.pad(weight_bf16_cuda, (0, padded - cols))
+        mx_rows = quantize_mxfp8_rows_torch(src, retain_scale_rows=False, allocate=allocate)
+        nbytes = (
+            mx_rows.values.numel() * mx_rows.values.element_size()
+            + mx_rows.scale_mma.numel() * mx_rows.scale_mma.element_size()
+        )
+        mod = cls(
+            values=mx_rows.values,
+            scale_mma=mx_rows.scale_mma,
+            in_features=cols,
+            padded_in_features=padded,
+            out_features=rows,
+        )
+        return mod, nbytes
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from b12x.gemm import mxfp8_linear
+
+        orig_prefix = x.shape[:-1]
+        y = mxfp8_linear.mm(x.reshape(-1, self.in_features), self._packed())
+        return y.reshape(*orig_prefix, self.out_features)
+
+
 class MoshiSwiGLU(nn.Module):
     """Moshi 2-way split SwiGLU FFN (`view(B, T, 2, hidden) -> silu(x0) * x1 -> linear_out`)."""
 
     def __init__(self, dim: int, hidden: int) -> None:
         super().__init__()
         self.hidden = hidden
-        self.linear_in = nn.Linear(dim, 2 * hidden, bias=False)
-        self.linear_out = nn.Linear(hidden, dim, bias=False)
+        self.linear_in: nn.Module = nn.Linear(dim, 2 * hidden, bias=False)
+        self.linear_out: nn.Module = nn.Linear(hidden, dim, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         proj = self.linear_in(x)
@@ -95,8 +170,8 @@ class MoshiTemporalLayer(nn.Module):
         self.max_period = max_period
 
         self.norm1 = RMSNormF32(dim)
-        self.in_proj = nn.Linear(dim, 3 * dim, bias=False)
-        self.out_proj = nn.Linear(dim, dim, bias=False)
+        self.in_proj: nn.Module = nn.Linear(dim, 3 * dim, bias=False)
+        self.out_proj: nn.Module = nn.Linear(dim, dim, bias=False)
         self.norm2 = RMSNormF32(dim)
         self.gating = MoshiSwiGLU(dim, ffn_hidden)
 
@@ -171,7 +246,6 @@ class MoshiDepFormerLayer(nn.Module):
         step_idx: int,
         kv_scratch: torch.Tensor,
     ) -> torch.Tensor:
-        # x: [B, 1, 1024]; kv_scratch: [2, B, 16, 8, 64] intra-frame scratch.
         bsz = x.shape[0]
         h = self.norm1(x)
         qkv = self.in_projs[step_idx](h).view(bsz, 1, 3, self.num_heads, self.head_dim)
@@ -250,6 +324,70 @@ def greedy_or_topk_sample(
     return torch.multinomial(probs, num_samples=1).squeeze(-1)
 
 
+def seeded_topk_sample(
+    logits: torch.Tensor,
+    *,
+    seed_u64: torch.Tensor,
+    step_counter_u64: torch.Tensor,
+    codebook_idx: int,
+    temperature: torch.Tensor,
+    top_k: torch.Tensor,
+) -> torch.Tensor:
+    """Deterministic CUDA-graph-safe SplitMix64 Gumbel-top-k sampler keyed by request seed.
+
+    Args:
+        logits: `[B, V]` float32 unnormalized log-probabilities.
+        seed_u64: `[B]` uint64 or int64 request seed tensor (`DeviceRequestState.seed`).
+        step_counter_u64: `[B]` uint64 or int64 step counter (`DeviceRequestState.rng_counter`).
+        codebook_idx: Intra-frame DepFormer codebook index (`0..7`).
+        temperature: `[B]` float32 temperature (`DeviceRequestState.parameters[:, 0]`).
+        top_k: `[B]` int32 top-k cutoff (`DeviceRequestState.top_k`; `<= 0` or `>= V` disables cutoff).
+    """
+    bsz, vocab = logits.shape
+    greedy = logits.argmax(dim=-1)
+
+    # Signed 64-bit two's-complement constants matching SplitMix64 unsigned constants.
+    c_golden = -7046029254386353131  # 0x9E3779B97F4A7C15
+    c_mul1 = -4658895280553007687  # 0xBF58476D1CE4E5B9
+    c_mul2 = -7723592293110705685  # 0x94D049BB133111EB
+
+    seed_i64 = seed_u64.view(torch.int64).view(bsz, 1)
+    step_i64 = step_counter_u64.view(torch.int64).view(bsz, 1)
+    bins = torch.arange(vocab, device=logits.device, dtype=torch.int64).view(1, vocab)
+    cb_u64 = ((codebook_idx + 1) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    cb_mix = cb_u64 - (1 << 64) if cb_u64 >= (1 << 63) else cb_u64
+    z = (seed_i64 ^ (step_i64 * c_golden) ^ cb_mix) + (bins * c_golden)
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)) * c_mul1
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)) * c_mul2
+    z = z ^ ((z >> 31) & 0x1FFFFFFFF)
+    # Map top 24 positive bits into open interval (2^-25, 1 - 2^-25) -> Gumbel(0, 1).
+    mantissa = ((z >> 39) & 0xFFFFFF).to(torch.float32)
+    uniform = (mantissa + 0.5) * (1.0 / 16_777_216.0)
+    gumbel = -torch.log(-torch.log(uniform))
+
+    safe_temp = temperature.view(bsz, 1).clamp_min(1e-5)
+    scaled = logits / safe_temp
+
+    sorted_vals, sorted_idx = torch.sort(scaled, dim=-1, descending=True)
+    ranks = bins  # [1, V]
+    k_eff = torch.where(
+        (top_k.view(bsz, 1) > 0) & (top_k.view(bsz, 1) < vocab),
+        top_k.view(bsz, 1).to(torch.int64),
+        torch.full((bsz, 1), vocab, device=logits.device, dtype=torch.int64),
+    )
+    masked_sorted = torch.where(
+        ranks < k_eff,
+        sorted_vals,
+        torch.full_like(sorted_vals, -float("inf")),
+    )
+    filtered = torch.empty_like(scaled)
+    filtered.scatter_(1, sorted_idx, masked_sorted)
+
+    sampled = (filtered + gumbel).argmax(dim=-1)
+    is_greedy = (temperature.view(bsz) <= 1e-5) | (top_k.view(bsz) == 1)
+    return torch.where(is_greedy, greedy, sampled)
+
+
 class PreparedMoshiLM(nn.Module):
     """CUDA-graph-capturable Moshi Temporal + 8-step unrolled DepFormer LM."""
 
@@ -308,6 +446,119 @@ class PreparedMoshiLM(nn.Module):
         ).view(1, 1 + c.n_q, 1)
         self.register_buffer("initial_tokens", init_tok, persistent=False)
 
+    @classmethod
+    def from_safetensors_streaming(
+        cls,
+        safetensors_path: str | Path,
+        *,
+        cfg: MoshiLMConfig | None = None,
+        device: torch.device,
+        quantization: str = "bf16",
+        allocate: Callable[..., torch.Tensor] | None = None,
+    ) -> tuple[PreparedMoshiLM, int]:
+        """Stream Moshi LM weights onto `device` (optionally quantizing Temporal linears to MXFP8).
+
+        Constructs module shells on `"meta"` first so full-precision BF16 Temporal
+        projections are never duplicated in CPU or GPU memory during loading.
+        """
+        if quantization not in ("bf16", "mxfp8"):
+            raise ValueError(f"unsupported quantization {quantization!r}")
+        cfg = cfg or MoshiLMConfig()
+        alloc = torch.empty if allocate is None else allocate
+        weights_bytes = 0
+
+        def make_bf16_param(cpu_tensor: torch.Tensor) -> nn.Parameter:
+            nonlocal weights_bytes
+            dst = alloc(cpu_tensor.shape, dtype=torch.bfloat16, device=device)
+            dst.copy_(cpu_tensor)
+            weights_bytes += dst.numel() * dst.element_size()
+            return nn.Parameter(dst, requires_grad=False)
+
+        with torch.device("meta"):
+            lm = cls(cfg, dtype=torch.bfloat16)
+
+        dep_q = cfg.dep_q
+        with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
+            for idx in range(cfg.n_q):
+                lm.emb[idx].weight = make_bf16_param(f.get_tensor(f"emb.{idx}.weight"))
+            lm.text_emb.weight = make_bf16_param(f.get_tensor("text_emb.weight"))
+            lm.out_norm.alpha = make_bf16_param(f.get_tensor("out_norm.alpha"))
+            lm.text_linear.weight = make_bf16_param(f.get_tensor("text_linear.weight"))
+
+            for l_idx, layer in enumerate(lm.layers):
+                p = f"transformer.layers.{l_idx}"
+                layer.norm1.alpha = make_bf16_param(f.get_tensor(f"{p}.norm1.alpha"))
+                layer.norm2.alpha = make_bf16_param(f.get_tensor(f"{p}.norm2.alpha"))
+                if quantization == "mxfp8":
+                    for target_obj, attr, key in (
+                        (layer, "in_proj", "self_attn.in_proj_weight"),
+                        (layer, "out_proj", "self_attn.out_proj.weight"),
+                        (layer.gating, "linear_in", "gating.linear_in.weight"),
+                        (layer.gating, "linear_out", "gating.linear_out.weight"),
+                    ):
+                        tmp_gpu = f.get_tensor(f"{p}.{key}").to(device=device, dtype=torch.bfloat16)
+                        mx_mod, nb = MoshiMxfp8Linear.from_bf16_weight(tmp_gpu, allocate=allocate)
+                        del tmp_gpu
+                        weights_bytes += nb
+                        setattr(target_obj, attr, mx_mod)
+                else:
+                    layer.in_proj.weight = make_bf16_param(f.get_tensor(f"{p}.self_attn.in_proj_weight"))
+                    layer.out_proj.weight = make_bf16_param(f.get_tensor(f"{p}.self_attn.out_proj.weight"))
+                    layer.gating.linear_in.weight = make_bf16_param(f.get_tensor(f"{p}.gating.linear_in.weight"))
+                    layer.gating.linear_out.weight = make_bf16_param(f.get_tensor(f"{p}.gating.linear_out.weight"))
+
+            for idx in range(dep_q):
+                lm.depformer_in[idx].weight = make_bf16_param(f.get_tensor(f"depformer_in.{idx}.weight"))
+                lm.linears[idx].weight = make_bf16_param(f.get_tensor(f"linears.{idx}.weight"))
+            lm.depformer_text_emb.weight = make_bf16_param(f.get_tensor("depformer_text_emb.weight"))
+            for idx in range(dep_q - 1):
+                lm.depformer_emb[idx].weight = make_bf16_param(f.get_tensor(f"depformer_emb.{idx}.weight"))
+
+            for l_idx, dlayer in enumerate(lm.depformer_layers):
+                p = f"depformer.layers.{l_idx}"
+                dlayer.norm1.alpha = make_bf16_param(f.get_tensor(f"{p}.norm1.alpha"))
+                dlayer.norm2.alpha = make_bf16_param(f.get_tensor(f"{p}.norm2.alpha"))
+                stacked_in = f.get_tensor(f"{p}.self_attn.in_proj_weight").view(
+                    dep_q, 3 * cfg.depformer_dim, cfg.depformer_dim
+                )
+                stacked_out = f.get_tensor(f"{p}.self_attn.out_proj.weight").view(
+                    dep_q, cfg.depformer_dim, cfg.depformer_dim
+                )
+                for s_idx in range(dep_q):
+                    dlayer.in_projs[s_idx].weight = make_bf16_param(stacked_in[s_idx])
+                    dlayer.out_projs[s_idx].weight = make_bf16_param(stacked_out[s_idx])
+                    dlayer.gating[s_idx].linear_in.weight = make_bf16_param(
+                        f.get_tensor(f"{p}.gating.{s_idx}.linear_in.weight")
+                    )
+                    dlayer.gating[s_idx].linear_out.weight = make_bf16_param(
+                        f.get_tensor(f"{p}.gating.{s_idx}.linear_out.weight")
+                    )
+
+        delays_buf = alloc((len(cfg.delays),), dtype=torch.int64, device=device)
+        delays_buf.copy_(torch.tensor(cfg.delays, dtype=torch.int64))
+        lm.register_buffer("delays_tensor", delays_buf, persistent=False)
+
+        init_buf = alloc((1, 1 + cfg.n_q, 1), dtype=torch.int64, device=device)
+        init_buf.copy_(
+            torch.tensor([cfg.text_card] + [cfg.audio_card] * cfg.n_q, dtype=torch.int64).view(1, 1 + cfg.n_q, 1)
+        )
+        lm.register_buffer("initial_tokens", init_buf, persistent=False)
+        lm.eval().requires_grad_(False)
+        return lm, weights_bytes
+
+    def warm_mxfp8_capacities(self, row_counts: tuple[int, ...], device: torch.device) -> None:
+        """Warm heuristic `b12x` MXFP8 GEMM plans for all required batch/sequence row capacities."""
+        seen: set[tuple[int, int, int]] = set()
+        for layer in self.layers:
+            for mod in (layer.in_proj, layer.out_proj, layer.gating.linear_in, layer.gating.linear_out):
+                if isinstance(mod, MoshiMxfp8Linear):
+                    for m in row_counts:
+                        key = (m, mod.in_features, mod.out_features)
+                        if key not in seen:
+                            seen.add(key)
+                            dummy = torch.zeros((m, mod.in_features), device=device, dtype=torch.bfloat16)
+                            _ = mod(dummy)
+
     def allocate_state(
         self,
         batch_size: int,
@@ -337,6 +588,20 @@ class PreparedMoshiLM(nn.Module):
             ),
         )
 
+    def forward_temporal_sequence(
+        self,
+        sequence_tokens: torch.Tensor,
+        state: MoshiLMState,
+        active_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run `T` causal Temporal steps in parallel on `[B, 17, T]` tokens -> `[B, T, D]` pre-norm output."""
+        x = self.text_emb(sequence_tokens[:, 0])
+        for cb_idx in range(self.cfg.n_q):
+            x = x + self.emb[cb_idx](sequence_tokens[:, cb_idx + 1])
+        for l_idx, layer in enumerate(self.layers):
+            x = layer.forward_stream(x, state.temporal_kv[l_idx], state.offsets, active_mask)
+        return self.out_norm(x)
+
     def forward_temporal_step(
         self,
         sequence_tokens: torch.Tensor,
@@ -344,12 +609,7 @@ class PreparedMoshiLM(nn.Module):
         active_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run 1 Temporal step on `[B, 17, 1]` delayed tokens -> `(transformer_out [B, 1, D], text_logits [B, V])`."""
-        x = self.text_emb(sequence_tokens[:, 0])
-        for cb_idx in range(self.cfg.n_q):
-            x = x + self.emb[cb_idx](sequence_tokens[:, cb_idx + 1])
-        for l_idx, layer in enumerate(self.layers):
-            x = layer.forward_stream(x, state.temporal_kv[l_idx], state.offsets, active_mask)
-        h = self.out_norm(x)
+        h = self.forward_temporal_sequence(sequence_tokens, state, active_mask)
         text_logits = self.text_linear(h[:, 0, :])
         return h, text_logits
 
@@ -384,37 +644,17 @@ class PreparedMoshiLM(nn.Module):
 
         return torch.stack(sampled_codes, dim=1), torch.stack(step_logits, dim=1)
 
-    def step_frame(
+    def prepare_step_input(
         self,
         user_codes: torch.Tensor,
         state: MoshiLMState,
-        *,
-        active_mask: torch.Tensor | None = None,
-        use_sampling: bool = False,
-        temp_text: float = 0.7,
-        top_k_text: int = 25,
-        temp_audio: float = 0.8,
-        top_k_audio: int = 250,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Execute one `80 ms` dual-stream Moshi step matching `LMGen._step`.
-
-        Args:
-            user_codes: `[B, 8, 1]` int64 user Mimi codes for the current 80 ms frame.
-            state: `MoshiLMState` updated in-place for active rows (`active_mask`).
-
-        Returns:
-            `(undelayed_out [B, 9, 1], ready_mask [B])`, where `undelayed_out[:, 0, 0]` is
-            the undelayed inner-monologue text token and `undelayed_out[:, 1:9, 0]` are the
-            8 undelayed assistant Mimi codes ready for `PreparedMimiCodec.decode_step` once
-            `ready_mask` (`offsets > max_delay`, i.e. from step 1 onward) is true.
-        """
+        active_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Write `user_codes` (`[B, 8, 1]`) into `delay_cache` and gather `[B, 17, 1]` delayed Temporal input."""
         bsz = user_codes.shape[0]
-        if active_mask is None:
-            active_mask = torch.ones((bsz,), device=user_codes.device, dtype=torch.bool)
-
         ct = state.delay_cache.shape[2]
         dep_q = self.cfg.dep_q
-        user_delays = self.delays_tensor[dep_q + 1 :]  # [8]
+        user_delays = self.delays_tensor[dep_q + 1 :]
         write_pos = (state.offsets[:, None, None] + user_delays[None, :, None]) % ct
         user_slice = state.delay_cache[:, dep_q + 1 :, :]
         old_user = user_slice.gather(2, write_pos)
@@ -424,26 +664,19 @@ class PreparedMoshiLM(nn.Module):
         is_init = (state.offsets[:, None, None] <= self.delays_tensor[None, :, None]) | (~active_mask[:, None, None])
         read_pos = (state.offsets % ct)[:, None, None].expand(bsz, 1 + self.cfg.n_q, 1)
         delayed_in = state.delay_cache.gather(2, read_pos)
-        delayed_in = torch.where(is_init, self.initial_tokens.expand(bsz, -1, -1), delayed_in)
+        return torch.where(is_init, self.initial_tokens.expand(bsz, -1, -1), delayed_in)
 
-        transformer_out, text_logits = self.forward_temporal_step(delayed_in, state, active_mask)
-        text_token = greedy_or_topk_sample(
-            text_logits.float(),
-            use_sampling=use_sampling,
-            temp=temp_text,
-            top_k=top_k_text,
-        )
-        audio_tokens, _ = self.forward_depformer_unrolled(
-            text_token,
-            transformer_out,
-            state,
-            sample_fn=lambda l, _cb: greedy_or_topk_sample(
-                l,
-                use_sampling=use_sampling,
-                temp=temp_audio,
-                top_k=top_k_audio,
-            ),
-        )
+    def commit_and_undelay(
+        self,
+        text_token: torch.Tensor,
+        audio_tokens: torch.Tensor,
+        state: MoshiLMState,
+        active_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance `offsets`, write generated `(text_token, audio_tokens)` to `delay_cache`, and gather undelayed output."""
+        bsz = text_token.shape[0]
+        ct = state.delay_cache.shape[2]
+        dep_q = self.cfg.dep_q
 
         new_offsets = torch.where(active_mask, state.offsets + 1, state.offsets)
         state.offsets.copy_(new_offsets)
@@ -463,7 +696,7 @@ class PreparedMoshiLM(nn.Module):
             torch.where(active_mask[:, None, None], audio_tokens.unsqueeze(-1), old_aud),
         )
 
-        gen_delays = self.delays_tensor[: dep_q + 1]  # [9]
+        gen_delays = self.delays_tensor[: dep_q + 1]
         out_idx = (state.offsets[:, None, None] - self.max_delay + gen_delays[None, :, None]) % ct
         out = state.delay_cache[:, : dep_q + 1, :].gather(2, out_idx)
         ready_mask = (state.offsets > self.max_delay) & active_mask
@@ -474,8 +707,46 @@ class PreparedMoshiLM(nn.Module):
         )
         return out, ready_mask
 
+    def step_frame(
+        self,
+        user_codes: torch.Tensor,
+        state: MoshiLMState,
+        *,
+        active_mask: torch.Tensor | None = None,
+        use_sampling: bool = False,
+        temp_text: float = 0.7,
+        top_k_text: int = 25,
+        temp_audio: float = 0.8,
+        top_k_audio: int = 250,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Execute one `80 ms` dual-stream Moshi step matching `LMGen._step`."""
+        bsz = user_codes.shape[0]
+        if active_mask is None:
+            active_mask = torch.ones((bsz,), device=user_codes.device, dtype=torch.bool)
+
+        delayed_in = self.prepare_step_input(user_codes, state, active_mask)
+        transformer_out, text_logits = self.forward_temporal_step(delayed_in, state, active_mask)
+        text_token = greedy_or_topk_sample(
+            text_logits.float(),
+            use_sampling=use_sampling,
+            temp=temp_text,
+            top_k=top_k_text,
+        )
+        audio_tokens, _ = self.forward_depformer_unrolled(
+            text_token,
+            transformer_out,
+            state,
+            sample_fn=lambda l, _cb: greedy_or_topk_sample(
+                l,
+                use_sampling=use_sampling,
+                temp=temp_audio,
+                top_k=top_k_audio,
+            ),
+        )
+        return self.commit_and_undelay(text_token, audio_tokens, state, active_mask)
+
     def load_weights(self, safetensors_path: str | Path) -> None:
-        """Load Moshi LM weights from `model.safetensors`, splitting stacked DepFormer projections."""
+        """Load Moshi LM BF16 weights into an existing CPU/GPU module instance."""
         dep_q = self.cfg.dep_q
         with safe_open(str(safetensors_path), framework="pt", device="cpu") as f:
             for idx in range(self.cfg.n_q):
@@ -504,8 +775,12 @@ class PreparedMoshiLM(nn.Module):
                 p = f"depformer.layers.{l_idx}"
                 dlayer.norm1.alpha.data.copy_(f.get_tensor(f"{p}.norm1.alpha"))
                 dlayer.norm2.alpha.data.copy_(f.get_tensor(f"{p}.norm2.alpha"))
-                stacked_in = f.get_tensor(f"{p}.self_attn.in_proj_weight").view(dep_q, 3 * self.cfg.depformer_dim, self.cfg.depformer_dim)
-                stacked_out = f.get_tensor(f"{p}.self_attn.out_proj.weight").view(dep_q, self.cfg.depformer_dim, self.cfg.depformer_dim)
+                stacked_in = f.get_tensor(f"{p}.self_attn.in_proj_weight").view(
+                    dep_q, 3 * self.cfg.depformer_dim, self.cfg.depformer_dim
+                )
+                stacked_out = f.get_tensor(f"{p}.self_attn.out_proj.weight").view(
+                    dep_q, self.cfg.depformer_dim, self.cfg.depformer_dim
+                )
                 for s_idx in range(dep_q):
                     dlayer.in_projs[s_idx].weight.data.copy_(stacked_in[s_idx])
                     dlayer.out_projs[s_idx].weight.data.copy_(stacked_out[s_idx])

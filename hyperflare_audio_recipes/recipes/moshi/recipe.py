@@ -19,7 +19,12 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
-from ignition.parameters import RecipeParameters
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    param,
+)
 
 from hyperflare_audio_recipes.parameters import AudioStreamSpec
 
@@ -36,6 +41,14 @@ PAGE_TOKENS = 64
 # 3,000-frame model sliding window rounded up to 47 * 64 = 3,008 paged KV slots (~240.6 s @ 12.5 Hz).
 MAX_CONTEXT_FRAMES = 3_008
 MIMI_CONTEXT_FRAMES = 250  # 25 Hz internal Mimi transformer context (20 s)
+MAX_REF_AUDIO_SAMPLES = 15 * SAMPLE_RATE  # 15.0 s @ 24 kHz = 360,000 samples
+MAX_USER_FRAMES = 188  # ceil(360,000 / 1,920) + 1 = 15.04 s @ 12.5 Hz
+DEFAULT_FEATURE_SLOTS = 4
+DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 8
+DEFAULT_MAX_TOKENS_OFFSET = 96
+TEXT_EOS_TOKEN_ID = 2  # </s>
+TEXT_PAD_TOKEN_ID = 3  # <pad>
+TEXT_EPD_TOKEN_ID = 0  # <unk>/epd
 ACTIVE_AUDIO_CODEBOOKS = 8  # 1 semantic + 7 acoustic Mimi RVQ codebooks per stream
 TOTAL_AUDIO_STREAMS = 16  # 8 assistant + 8 user codebooks
 TEXT_VOCAB_SIZE = 32_000
@@ -45,8 +58,9 @@ DELAYS = (0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1)
 # Exact safetensors bytes in kyutai/moshiko-pytorch-bf16@2bfc9ae6e89079a5cc7ed2a68436010d91a3d289
 # (model.safetensors 15,375,500,136 B + tokenizer-e351c8d8-checkpoint125.safetensors 384,644,900 B).
 _STORED_BYTES = 15_760_145_036
-# Retained GPU weight bytes after dropping unused Mimi RVQ codebooks 8..31 (BF16 default; ~8.9 GiB under mxfp8).
+# Retained GPU weight bytes after dropping unused Mimi RVQ codebooks 8..31 (BF16 default; ~8.84 GiB under mxfp8).
 _DEVICE_BYTES_BF16 = 15_705_421_824
+_DEVICE_BYTES_MXFP8 = 9_487_613_952
 _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 
 
@@ -54,13 +68,29 @@ _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 class MoshiParameters(RecipeParameters):
     """Preparation parameters for single-GPU Moshi 24 kHz speech and duplex cores."""
 
-    quantization: str = "bf16"
+    max_concurrency: int = 1
+    max_concurrency_limit: int = 1
+    prefill_chunk: int = 64
+    quantization: str = param(
+        "bf16",
+        flag="--quantization",
+        choices=_VALID_QUANTIZATIONS,
+        scope=ParameterScope.TARGET_WEIGHT,
+        group="capacity and compression",
+        help="Temporal Transformer linear weight precision",
+    )
 
     def __post_init__(self) -> None:
         if self.quantization not in _VALID_QUANTIZATIONS:
             raise ValueError(
                 f"unsupported Moshi quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        base = super().adjust_weights_bytes(weights_bytes, context)
+        if self.quantization == "mxfp8":
+            return _DEVICE_BYTES_MXFP8
+        return base
 
 
 def prepare(
@@ -86,7 +116,11 @@ def prepare(
         params = RECIPE.parameters
     return prepare_model(
         snapshot,
-        PreparationConfig(parameters=params, retain_graphs=bool(retain_graphs)),
+        PreparationConfig(
+            parameters=params,
+            prefill_chunk=params.prefill_chunk,
+            retain_graphs=bool(retain_graphs),
+        ),
         progress=progress,
         core_storage=core_storage,
     )
