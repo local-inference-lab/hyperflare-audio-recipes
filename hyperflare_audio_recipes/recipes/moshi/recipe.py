@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Kyutai Moshi (moshiko-pytorch-bf16) 24 kHz 12.5 Hz speech/duplex recipe declaration.
+
+Imports no GPU or PyTorch modules so CLI help, resolution, and memory planning
+run offline without a CUDA runtime.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import MappingProxyType
+
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+)
+from ignition.parameters import RecipeParameters
+
+from hyperflare_audio_recipes.parameters import AudioStreamSpec
+
+SAMPLE_RATE = 24_000
+FRAME_RATE_HZ = 12.5
+SAMPLES_PER_FRAME = 1_920  # 80 ms @ 24 kHz
+STREAM_SPEC = AudioStreamSpec(
+    sample_rate=SAMPLE_RATE,
+    channels=1,
+    samples_per_step=SAMPLES_PER_FRAME,
+)
+
+PAGE_TOKENS = 64
+# 3,000-frame model sliding window rounded up to 47 * 64 = 3,008 paged KV slots (~240.6 s @ 12.5 Hz).
+MAX_CONTEXT_FRAMES = 3_008
+MIMI_CONTEXT_FRAMES = 250  # 25 Hz internal Mimi transformer context (20 s)
+ACTIVE_AUDIO_CODEBOOKS = 8  # 1 semantic + 7 acoustic Mimi RVQ codebooks per stream
+TOTAL_AUDIO_STREAMS = 16  # 8 assistant + 8 user codebooks
+TEXT_VOCAB_SIZE = 32_000
+AUDIO_CARDINALITY = 2_048
+DELAYS = (0, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1)
+
+# Exact safetensors bytes in kyutai/moshiko-pytorch-bf16@2bfc9ae6e89079a5cc7ed2a68436010d91a3d289
+# (model.safetensors 15,375,500,136 B + tokenizer-e351c8d8-checkpoint125.safetensors 384,644,900 B).
+_STORED_BYTES = 15_760_145_036
+# Retained GPU weight bytes after dropping unused Mimi RVQ codebooks 8..31 (BF16 default; ~8.9 GiB under mxfp8).
+_DEVICE_BYTES_BF16 = 15_705_421_824
+_VALID_QUANTIZATIONS = ("bf16", "mxfp8")
+
+
+@dataclass(frozen=True)
+class MoshiParameters(RecipeParameters):
+    """Preparation parameters for single-GPU Moshi 24 kHz speech and duplex cores."""
+
+    quantization: str = "bf16"
+
+    def __post_init__(self) -> None:
+        if self.quantization not in _VALID_QUANTIZATIONS:
+            raise ValueError(
+                f"unsupported Moshi quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
+            )
+
+
+def prepare(
+    snapshot,
+    plan,
+    *,
+    compile_forwards,
+    kernel_cache,
+    progress,
+    retain_graphs=False,
+    core_storage=None,
+    ranks=None,
+):
+    """Prepare CUDA-graph-captured Mimi + Temporal + DepFormer runtime modules."""
+    from .bootstrap import PreparationConfig
+    from .bootstrap import prepare as prepare_model
+
+    if plan.world_size != 1 or ranks is not None:
+        raise ValueError("Moshi preparation supports one local GPU")
+    del compile_forwards, kernel_cache
+    params = getattr(plan, "parameters", None)
+    if not isinstance(params, MoshiParameters):
+        params = RECIPE.parameters
+    return prepare_model(
+        snapshot,
+        PreparationConfig(parameters=params, retain_graphs=bool(retain_graphs)),
+        progress=progress,
+        core_storage=core_storage,
+    )
+
+
+def usage(prepared):
+    """Report single-rank device memory usage after preparation."""
+    return (RankUsage(prepared.memory_report["pages"], prepared.memory_report["free_device_bytes"]),)
+
+
+RECIPE = Recipe(
+    name="moshiko_pytorch_bf16",
+    served_model_name="Moshiko-BF16",
+    prepare=prepare,
+    usage=usage,
+    # Verified from Kyutai Moshi model card and LMGen defaults (audio temp=0.8, top_k=250, no top_p cutoff).
+    sampling_defaults=SamplingDefaults(
+        temperature=0.8,
+        top_p=1.0,
+        top_k=250,
+    ),
+    checkpoints=(
+        Checkpoint(
+            alias="moshiko-pytorch-bf16",
+            repository="kyutai/moshiko-pytorch-bf16",
+            revision="2bfc9ae6e89079a5cc7ed2a68436010d91a3d289",
+            architecture="MoshiLM",
+            stored_bytes=_STORED_BYTES,
+            device_bytes=_DEVICE_BYTES_BF16,
+        ),
+    ),
+    context=MAX_CONTEXT_FRAMES,
+    page_tokens=PAGE_TOKENS,
+    parameters=MoshiParameters(),
+    ranks=MappingProxyType(
+        {
+            1: RankCosts(
+                # Per-session Mimi encoder/decoder streaming conv tails + 2x250-frame 512-dim KV rings + delay ring.
+                state_row_bytes=20 * 1024 * 1024,
+                # 32 layers * 2 (K,V) * 32 heads * 128 head_dim * 64 page_tokens * 2 B (BF16).
+                page_bytes=32 * 2 * 32 * 128 * PAGE_TOKENS * 2,
+            )
+        }
+    ),
+)
