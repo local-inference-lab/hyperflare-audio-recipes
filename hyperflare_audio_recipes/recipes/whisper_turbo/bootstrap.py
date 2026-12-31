@@ -90,6 +90,10 @@ class PreparationConfig(BasePreparationConfig):
     max_context: int = MAX_CONTEXT_TOKENS
     max_active: int = DEFAULT_MAX_CONCURRENCY
     feature_slots: int = DEFAULT_FEATURE_SLOTS
+    model_id: str = "openai/whisper-large-v3-turbo"
+    served_model_name: str = RECIPE.served_model_name
+    alias_prefix: str = "whisper-large-v3-turbo"
+    default_language: str = ""
 
     def __post_init__(self) -> None:
         if self.prefill_chunk <= 0 or self.max_context < PAGE_TOKENS or self.max_context % PAGE_TOKENS != 0:
@@ -107,17 +111,22 @@ class PreparationConfig(BasePreparationConfig):
 def runtime_assets(snapshot: str | Path) -> dict[str, dict[str, str]]:
     """Build verified tokenizer and template assets without modifying snapshot files."""
     snap = Path(snapshot)
-    if (snap / "tokenizer.json").is_file():
-        tokenizer_asset = verified_file_asset(snap / "tokenizer.json")
-    elif (snap / "vocab.json").is_file() and (snap / "merges.txt").is_file():
-        from transformers import AutoTokenizer
+    tokenizer_asset: dict[str, str] | None = None
+    if (snap / "tokenizer_config.json").is_file() or ((snap / "vocab.json").is_file() and (snap / "merges.txt").is_file()):
+        try:
+            from transformers import AutoTokenizer
 
-        tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, use_fast=True)
-        tokenizer_asset = verified_text_asset(tok.backend_tokenizer.to_str())
-    else:
-        raise FileNotFoundError(
-            f"Whisper snapshot {snap} requires tokenizer.json or vocab.json + merges.txt"
-        )
+            tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, use_fast=True)
+            tokenizer_asset = verified_text_asset(tok.backend_tokenizer.to_str())
+        except Exception:
+            tokenizer_asset = None
+    if tokenizer_asset is None:
+        if (snap / "tokenizer.json").is_file():
+            tokenizer_asset = verified_file_asset(snap / "tokenizer.json")
+        else:
+            raise FileNotFoundError(
+                f"Whisper snapshot {snap} requires tokenizer.json or vocab.json + merges.txt"
+            )
     return {
         "tokenizer": tokenizer_asset,
         "chat_template": verified_text_asset(_TRANSCRIPTION_CHAT_TEMPLATE),
@@ -173,13 +182,15 @@ def _session_identity(snap: Path, config: PreparationConfig) -> str:
     gen_path = snap / "generation_config.json"
     gen_bytes = gen_path.read_bytes() if gen_path.is_file() else b""
     payload = {
+        "model_id": config.model_id,
         "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
         "generation_config_sha256": hashlib.sha256(gen_bytes).hexdigest(),
         "quantization": config.parameters.quantization,
         "prefill_chunk": config.prefill_chunk,
         "max_context": config.max_context,
         "max_active": config.max_active,
-        "feature_slots": max(config.feature_slots, request_capacity(config.max_active)),
+        "feature_slots": config.feature_slots,
+        "default_language": config.default_language,
         "contract": "whisper_turbo.v2",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -729,7 +740,7 @@ def prepare(
             prompt_template=WHISPER_PROMPT_TEMPLATE,
             translation_prompt_template=WHISPER_TRANSLATION_PROMPT_TEMPLATE,
             languages=TRANSCRIPTION_LANGUAGES,
-            default_language="",
+            default_language=config.default_language,
             default_max_tokens_per_second=12,
             default_max_tokens_offset=32,
         ),
@@ -753,12 +764,14 @@ def prepare(
 
     frontend = build_frontend_settings(snap, eos_token_id=cfg.eos_token_id)
     assets = runtime_assets(snap)
-    served_names = [RECIPE.served_model_name, "whisper-large-v3-turbo"]
+    served_names = [config.served_model_name]
+    if config.alias_prefix not in served_names:
+        served_names.append(config.alias_prefix)
     if quantization == "mxfp8":
-        served_names.append("whisper-large-v3-turbo-mxfp8")
+        served_names.append(f"{config.alias_prefix}-mxfp8")
 
     server_config = {
-        "model_id": "openai/whisper-large-v3-turbo",
+        "model_id": config.model_id,
         "served_names": served_names,
         "identity": identity,
         "model_contract": model_contract,
