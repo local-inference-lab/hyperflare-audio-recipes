@@ -5,6 +5,17 @@
 Audio and speech model recipes and preparation components for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 
+## Registered recipes
+
+- `qwen3-tts-0.6b-base` (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`) — 24 kHz 12.5 Hz
+  speech synthesis and zero-shot voice cloning over `/v1/audio/speech`.
+- `whisper-large-v3-turbo`
+  (`openai/whisper-large-v3-turbo@41f01f3fe87f28c78e2fbf8b568835947dd65ed9`) —
+  16 kHz 100-language automatic speech recognition and speech-to-English
+  translation over `/v1/audio/transcriptions` and `/v1/audio/translations`,
+  supporting automatic language identification, `<|startofprev|>` context
+  prompts, and `--quantization {bf16,mxfp8}`.
+
 ## Repository layout
 
 - `hyperflare_audio_recipes/recipes/` — audio/speech model recipes registered
@@ -22,14 +33,15 @@ Install dependencies and export a runtime core:
 
 ```sh
 uv sync --extra test
-.venv/bin/ignition-audio export RECIPE --gpus 0
+.venv/bin/ignition-audio export whisper-large-v3-turbo --gpus 0
+.venv/bin/ignition-audio export whisper-large-v3-turbo --gpus 0 --quantization mxfp8
 ```
 
 Serve the exported core with the native `flare` binary from
 `NVIDIA/hyperflare-inference`:
 
 ```sh
-flare run CORE
+flare run whisper-large-v3-turbo
 ```
 
 Run the CPU test suite:
