@@ -23,7 +23,9 @@ from hyperflare_audio_recipes.recipes.minicpmo_tts.recipe import (
     CHUNK_SPEECH_TOKENS,
     DEFAULT_MAX_TOKENS_OFFSET,
     DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN,
+    DEFAULT_SPEECH_LANGUAGE,
     MAX_REF_AUDIO_SAMPLES,
+    SPEECH_LANGUAGES,
     STREAM_SPEC,
 )
 from hyperflare_audio_recipes.recipes.minicpmo_tts.talker import MiniCPMTtsConfig
@@ -50,7 +52,7 @@ def test_minicpmo_tts_registered_and_offline_importable():
     assert ckpt.repository == "openbmb/MiniCPM-o-5_5"
     assert ckpt.revision == "b2edea784972888c43d42ce5c76d97ea5814d4b9"
     assert ckpt.stored_bytes == 71_889_658_276
-    assert ckpt.device_bytes == 1_709_264_632
+    assert ckpt.device_bytes == 1_709_505_400
     assert STREAM_SPEC.sample_rate == 24_000
     assert STREAM_SPEC.channels == 1
     assert STREAM_SPEC.samples_per_step == 15_360
@@ -58,6 +60,8 @@ def test_minicpmo_tts_registered_and_offline_importable():
     assert CHUNK_SPEECH_TOKENS == 8
     assert DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN == 4
     assert DEFAULT_MAX_TOKENS_OFFSET == 8
+    assert SPEECH_LANGUAGES == ("en", "zh")
+    assert DEFAULT_SPEECH_LANGUAGE == "en"
 
 
 def test_minicpmo_tts_config_and_pure_python_onnx_extractors():
@@ -200,6 +204,19 @@ with export_options(cache_dir), recorder:
         )
         catalog = rebuild_weights_metadata(prepared.rebuild_weights)
         assert catalog["unavailable"] == [], catalog["unavailable"]
+        speech_fe = prepared.server_config["model_contract"]["frontend"]["speech"]
+        assert list(speech_fe["languages"]) == ["en", "zh"], speech_fe
+        assert speech_fe["default_language"] == "en", speech_fe
+        # Verify built-in default voice replay when audio_feature_slots[0] == -1 (omitted ref_audio),
+        # then reset mutable request/cursor state via init before exporting.
+        prepared.buffers["audio_feature_slots"].fill_(-1)
+        prepared.buffers["query_lengths"].fill_(4)
+        prepared.buffers["token_ids"][:4].copy_(torch.tensor([10, 20, 30, 40], device="cuda:0", dtype=torch.int32))
+        prepared.graphs["prefill_64"].replay()
+        torch.cuda.synchronize(0)
+        assert torch.isfinite(prepared.buffers["audio_pcm"]).all()
+        prepared.graphs["init"].replay()
+        torch.cuda.synchronize(0)
         export_core(
             prepared,
             recorder,

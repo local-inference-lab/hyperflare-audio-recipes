@@ -43,6 +43,8 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .flow import (
     MAX_CHUNK_IN_TOKENS,
+    MAX_PROMPT_MELS,
+    MAX_PROMPT_TOKENS,
     PRE_LOOKAHEAD_TOKENS,
     CausalMaskedDiffWithXvec,
     FlowPromptState,
@@ -66,14 +68,87 @@ from .recipe import (
     DEFAULT_FEATURE_SLOTS,
     DEFAULT_MAX_TOKENS_OFFSET,
     DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN,
+    DEFAULT_SPEECH_LANGUAGE,
     MAX_REF_AUDIO_SAMPLES,
     PAGE_TOKENS,
+    PINNED_DEFAULT_VOICE_FILENAME,
+    PINNED_DEFAULT_VOICE_REPO,
+    PINNED_DEFAULT_VOICE_REVISION,
     RECIPE,
+    SPEECH_LANGUAGES,
     MiniCPMTtsParameters,
 )
 from .talker import MiniCPMTtsConfig, MiniCPMTtsTalker, build_llama_rope_cache
 
 _SPEECH_CHAT_TEMPLATE = "{{- messages[0].content if messages else '' -}}"
+
+
+class DefaultVoicePrompt(torch.nn.Module):
+    """Persistent FP32 speaker embedding and mel prompt features for the built-in default voice."""
+
+    def __init__(self, p_mel: torch.Tensor, spk_emb: torch.Tensor) -> None:
+        super().__init__()
+        self.p_mel = torch.nn.Parameter(p_mel, requires_grad=False)
+        self.spk_emb = torch.nn.Parameter(spk_emb, requires_grad=False)
+
+
+def _load_default_voice_waveform(snap: Path, explicit_wav: str) -> tuple[torch.Tensor, int]:
+    """Load and resample the built-in default reference voice to 24 kHz mono ``[1, 1, MAX_REF_AUDIO_SAMPLES]``."""
+    import wave
+
+    wav_path: Path | None = None
+    if explicit_wav:
+        candidate = Path(explicit_wav).expanduser().resolve()
+        if not candidate.is_file():
+            raise FileNotFoundError(f"--default-voice-wav file does not exist: {candidate}")
+        wav_path = candidate
+    else:
+        for rel in ("assets/default_ref_24k.wav", "assets/ref_audios/default.wav"):
+            local_cand = snap / rel
+            if local_cand.is_file():
+                wav_path = local_cand
+                break
+        if wav_path is None:
+            from huggingface_hub import hf_hub_download
+
+            downloaded = hf_hub_download(
+                PINNED_DEFAULT_VOICE_REPO,
+                PINNED_DEFAULT_VOICE_FILENAME,
+                revision=PINNED_DEFAULT_VOICE_REVISION,
+            )
+            wav_path = Path(downloaded)
+
+    with wave.open(str(wav_path), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sr = wf.getframerate()
+        nframes = wf.getnframes()
+        raw = wf.readframes(nframes)
+
+    if sampwidth == 2:
+        pcm_i16 = torch.frombuffer(bytearray(raw), dtype=torch.int16).to(torch.float32) / 32768.0
+        mono = pcm_i16.view(-1, channels).mean(dim=1)
+    elif sampwidth == 4:
+        pcm_i32 = torch.frombuffer(bytearray(raw), dtype=torch.int32).to(torch.float32) / 2147483648.0
+        mono = pcm_i32.view(-1, channels).mean(dim=1)
+    else:
+        raise ValueError(f"unsupported PCM sample width {sampwidth} in {wav_path}")
+
+    if sr != SAMPLE_RATE:
+        target_len = max(16, round(mono.numel() * SAMPLE_RATE / sr))
+        mono = torch.nn.functional.interpolate(
+            mono.view(1, 1, -1),
+            size=target_len,
+            mode="linear",
+            align_corners=False,
+        ).view(-1)
+
+    valid = min(int(mono.numel()), MAX_REF_AUDIO_SAMPLES)
+    if valid < 16:
+        raise ValueError(f"default voice WAV {wav_path} has fewer than 16 samples ({valid})")
+    padded = torch.zeros((1, 1, MAX_REF_AUDIO_SAMPLES), dtype=torch.float32)
+    padded[0, 0, :valid] = mono[:valid].clamp(-1.0, 1.0)
+    return padded, valid
 
 declare_module_buffers("torch.nn.modules.batchnorm.BatchNorm1d", ("running_mean", "running_var"))
 declare_module_buffers(
@@ -178,7 +253,8 @@ def _session_identity(snap: Path, config: PreparationConfig) -> str:
         "max_context": config.max_context,
         "max_active": config.max_active,
         "feature_slots": config.feature_slots,
-        "contract": "minicpmo_tts.v1",
+        "default_voice_wav": config.parameters.default_voice_wav,
+        "contract": "minicpmo_tts.v2",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -277,7 +353,31 @@ def prepare(
             device=device,
             param_dtype=None,  # preserves float64 f0_predictor and float32 generator body
         )
+
+        def_wav_cpu, def_wav_len = _load_default_voice_waveform(snap, config.parameters.default_voice_wav)
+        def_wav_gpu = def_wav_cpu.to(device=device)
+        def_len_gpu = torch.tensor([def_wav_len], device=device, dtype=torch.int32)
+        def_pcm16, def_len16 = resampler(def_wav_gpu, def_len_gpu)
+        def_fb, def_fb_len = kaldi_fbank(def_pcm16, def_len16)
+        def_spk = campplus(def_fb, def_fb_len)  # [1, 192] float32
+        def_codes, def_code_len = s3_tokenizer(def_pcm16, def_len16)  # [1, 375], [1] int64
+        def_mel = prompt_mel_extractor(def_wav_gpu, def_len_gpu, def_code_len * 2)  # [1, 750, 80] float32
+        default_voice = DefaultVoicePrompt(def_mel.detach().cpu(), def_spk.detach().cpu())
+        weights_bytes += _materialize_module_on_device(
+            default_voice,
+            device=device,
+            param_dtype=torch.float32,
+        )
+        default_p_codes_cpu = def_codes.detach().cpu().to(torch.int64)
+        default_p_code_len_cpu = def_code_len.detach().cpu().to(torch.int64)
+        del def_wav_gpu, def_len_gpu, def_pcm16, def_len16, def_fb, def_fb_len, def_spk, def_codes, def_code_len, def_mel
     release_unused()
+
+    default_p_codes = persistent_empty((1, MAX_PROMPT_TOKENS), torch.int64, device)
+    default_p_codes.copy_(default_p_codes_cpu)
+    default_p_code_len = persistent_empty((1,), torch.int64, device)
+    default_p_code_len.copy_(default_p_code_len_cpu)
+    default_slot_index = torch.tensor([feature_slots], device=device, dtype=torch.int64)
 
     cos, sin = build_llama_rope_cache(talker_max_ctx, cfg.head_dim, cfg.rope_theta, device, torch.bfloat16)
     eos_only_logits = torch.full((max_active, vocab), -float("inf"), device=device, dtype=torch.float32)
@@ -330,8 +430,10 @@ def prepare(
     chunk_buf = torch.zeros((max_active, MAX_CHUNK_IN_TOKENS), device=device, dtype=torch.int64)
     logits_buf = torch.zeros((max_active, vocab), device=device, dtype=torch.float32)
 
+    # Allocate `feature_slots + 1` slots: `0..feature_slots - 1` hold runtime `AUDIO_ENCODE`
+    # voice-cloning references, and slot `feature_slots` holds the built-in default voice.
     flow_prompt_state = FlowPromptState.allocate(
-        feature_slots,
+        feature_slots + 1,
         n_timesteps=flow.decoder.n_timesteps,
         enc_layers=len(flow.encoder.encoders),
         up_layers=len(flow.encoder.up_encoders),
@@ -407,6 +509,9 @@ def prepare(
         cos,
         sin,
         eos_only_logits,
+        default_p_codes,
+        default_p_code_len,
+        default_slot_index,
         req_state,
         admit_bufs,
         prepared_admission.errors,
@@ -439,16 +544,34 @@ def prepare(
 
     def run_audio_encode() -> None:
         slot = audio_feature_slot[0:1].long().clamp(0, feature_slots - 1)
+        is_silent_sentinel = audio_tensor.abs().amax().view(1) < 1e-6
         pcm16, len16 = resampler(audio_tensor, audio_length)
         fb, fb_len = kaldi_fbank(pcm16, len16)
-        spk_emb = campplus(fb, fb_len)  # [1, 192]
-        p_codes, p_code_len = s3_tokenizer(pcm16, len16)  # [1, 375], [1]
-        p_mel = prompt_mel_extractor(audio_tensor, audio_length, p_code_len * 2)  # [1, 750, 80]
+        spk_live = campplus(fb, fb_len)  # [1, 192]
+        codes_live, code_len_live = s3_tokenizer(pcm16, len16)  # [1, 375], [1]
+        mel_live = prompt_mel_extractor(audio_tensor, audio_length, code_len_live * 2)  # [1, 750, 80]
+        p_codes = torch.where(is_silent_sentinel.view(1, 1), default_p_codes, codes_live)
+        p_code_len = torch.where(is_silent_sentinel, default_p_code_len, code_len_live)
+        p_mel = torch.where(is_silent_sentinel.view(1, 1, 1), default_voice.p_mel, mel_live)
+        spk_emb = torch.where(is_silent_sentinel.view(1, 1), default_voice.spk_emb, spk_live)
         flow.setup_prompt_cache(p_codes, p_code_len, p_mel, spk_emb, flow_prompt_state, slot)
         prepared_audio_completion()
 
     def run_prefill() -> None:
-        v_slot = audio_feature_slots[0:1].long().clamp(0, feature_slots - 1)
+        flow.setup_prompt_cache(
+            default_p_codes,
+            default_p_code_len,
+            default_voice.p_mel,
+            default_voice.spk_emb,
+            flow_prompt_state,
+            default_slot_index,
+        )
+        raw_slot = audio_feature_slots[0:1].long()
+        v_slot = torch.where(
+            raw_slot < 0,
+            default_slot_index,
+            raw_slot.clamp(0, feature_slots - 1),
+        )
         active_voice_slot.copy_(v_slot)
         flow_stream_state.reset_from_prompt(flow_prompt_state, v_slot)
         voc_state.reset()
@@ -761,8 +884,8 @@ def prepare(
             "prefix_boundary": None,
             "image_tokens": None,
             "speech": c.speech_frontend(
-                languages=(),
-                default_language="",
+                languages=SPEECH_LANGUAGES,
+                default_language=DEFAULT_SPEECH_LANGUAGE,
                 supports_instructions=False,
                 default_max_tokens_per_input_token=DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN,
                 default_max_tokens_offset=DEFAULT_MAX_TOKENS_OFFSET,
@@ -795,6 +918,7 @@ def prepare(
         "speech_tokenizer": s3_tokenizer,
         "flow": flow,
         "hift": hift,
+        "default_voice": default_voice,
     }
     zero_tensors = [
         kv_k,
@@ -822,7 +946,7 @@ def prepare(
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights_roots,
-            components=("talker", "speaker_encoder", "speech_tokenizer", "flow", "hift"),
+            components=("talker", "speaker_encoder", "speech_tokenizer", "flow", "hift", "default_voice"),
             layers=(),
         ),
         device=config.device,
@@ -851,6 +975,10 @@ def prepare(
             prompt_mel_extractor,
             flow,
             hift,
+            default_voice,
+            default_p_codes,
+            default_p_code_len,
+            default_slot_index,
             req_state,
             admit_bufs,
             completion,

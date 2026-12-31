@@ -19,7 +19,7 @@ from ignition.declaration import (
     Recipe,
     SamplingDefaults,
 )
-from ignition.parameters import RecipeParameters
+from ignition.parameters import ParameterScope, RecipeParameters, param
 
 from hyperflare_audio_recipes.parameters import AudioStreamSpec
 
@@ -36,17 +36,36 @@ CHUNK_SPEECH_TOKENS = 8  # 8 S3 tokens (320 ms) synthesized per decode_1 step
 DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 4
 DEFAULT_MAX_TOKENS_OFFSET = 8
 DEFAULT_FEATURE_SLOTS = 2
+SPEECH_LANGUAGES = ("en", "zh")
+DEFAULT_SPEECH_LANGUAGE = "en"
+PINNED_DEFAULT_VOICE_REPO = "malaiwah/MiniCPM-o-5_5-FLARE"
+PINNED_DEFAULT_VOICE_REVISION = "a63490f57e09a42cf13aa1d173b6f3fd6fbb2883"
+PINNED_DEFAULT_VOICE_FILENAME = "assets/default_ref_24k.wav"
 
 # Indexed safetensors bytes across all 16 shards of openbmb/MiniCPM-o-5_5 and retained GPU weight
 # bytes for the speech synthesis subsystem (BF16 MiniCPMTtsTalker + FP32 CampPlusSpeakerEncoder +
-# FP32 S3TokenizerV2GPU + BF16 CausalMaskedDiffWithXvec + FP32/FP64 CausalHiFTGenerator).
+# FP32 S3TokenizerV2GPU + BF16 CausalMaskedDiffWithXvec + FP32/FP64 CausalHiFTGenerator +
+# FP32 built-in default reference voice prompt conditioning).
 _STORED_BYTES = 71_889_658_276
-_DEVICE_BYTES = 1_709_264_632
+_DEVICE_BYTES = 1_709_505_400
 
 
 @dataclass(frozen=True)
 class MiniCPMTtsParameters(RecipeParameters):
     """Preparation parameters for single-GPU MiniCPM-o 5.5 speech synthesis."""
+
+    default_voice_wav: str = param(
+        "",
+        flag="--default-voice-wav",
+        group="speech conditioning",
+        metavar="PATH",
+        manifest_key="default_voice_wav",
+        dict_key="default_voice_wav",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="pinned MiniCPM-o 5.5 default reference WAV",
+        help="optional path to a custom 24 kHz/16 kHz mono WAV baked in as the built-in default voice when ref_audio is omitted",
+        status_label=lambda v: f"default voice {v}" if v else None,
+    )
 
 
 def prepare(
@@ -69,7 +88,10 @@ def prepare(
     del compile_forwards, kernel_cache
     return prepare_model(
         snapshot,
-        PreparationConfig(retain_graphs=bool(retain_graphs)),
+        PreparationConfig(
+            parameters=plan.parameters,
+            retain_graphs=bool(retain_graphs),
+        ),
         progress=progress,
         core_storage=core_storage,
     )
