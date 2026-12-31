@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preparation bootstrap for single-GPU Qwen3-TTS-12Hz-0.6B-Base cores."""
+"""Preparation bootstrap for single-GPU Qwen3-TTS-12Hz-0.6B-Base and 1.7B-Base cores."""
 
 from __future__ import annotations
 
@@ -37,11 +37,13 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.tensor_metadata import record_numeric_tensor
+from safetensors import safe_open
 
 from .config import Qwen3TtsConfig
 from .model import (
     SpeakerEncoder,
     SpeechTokenizer12HzDecoder,
+    SpeechTokenizer12HzEncoder,
     TalkerModel,
     _build_rope_cache,
 )
@@ -51,6 +53,9 @@ from .recipe import (
     LANGUAGES,
     MAX_REF_AUDIO_SAMPLES,
     PAGE_TOKENS,
+    PRESET_DIALECT_IDS,
+    PRESET_MAGIC_I16,
+    PRESET_SPEAKERS,
     RECIPE,
     Qwen3TtsParameters,
 )
@@ -58,6 +63,7 @@ from .recipe import (
 # Speech endpoints tokenize spoken text directly through the frontend tokenizer;
 # PROMPT_JINJA cores still require a valid chat_template asset in core metadata.
 _SPEECH_CHAT_TEMPLATE = "{{- messages[0].content if messages else '' -}}"
+_PRESET_BUNDLE_PATH = Path(__file__).resolve().parent / "preset_speakers_1b7.safetensors"
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,10 @@ class PreparationConfig(BasePreparationConfig):
     prefill_chunk: int = 512
     max_context: int = 512
     max_active: int = 1
+    max_ref_audio_samples: int = MAX_REF_AUDIO_SAMPLES
+    enable_icl: bool = True
+    model_id: str = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
+    served_model_name: str = RECIPE.served_model_name
 
     def __post_init__(self) -> None:
         if self.prefill_chunk <= 0 or self.max_context < PAGE_TOKENS or self.max_context % PAGE_TOKENS != 0:
@@ -77,22 +87,30 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("prefill_chunk must not exceed max_context")
         if self.max_active != 1:
             raise ValueError("Qwen3-TTS preparation requires max_active == 1")
+        if self.max_ref_audio_samples < 1_920 or self.max_ref_audio_samples % 1_920 != 0:
+            raise ValueError("max_ref_audio_samples must be a positive multiple of 1920")
 
 
 def runtime_assets(snapshot: str | Path) -> dict[str, dict[str, str]]:
     """Build verified tokenizer and chat-template serving assets without modifying snapshot files.
 
-    Upstream ``Qwen/Qwen3-TTS-12Hz-0.6B-Base`` publishes ``vocab.json``, ``merges.txt``,
+    Upstream ``Qwen/Qwen3-TTS-12Hz-*-Base`` publishes ``vocab.json``, ``merges.txt``,
     and ``tokenizer_config.json`` without ``tokenizer.json`` or ``chat_template.jinja``.
-    Converting the BPE vocabulary and added special tokens in memory keeps preparation
-    self-contained on unmodified Hugging Face cache snapshots.
+    Prepending an isolated ``\\n`` pre-tokenizer split keeps ``vocab_size`` unchanged while
+    preventing BPE merges across Helios's ``instructions\\nref_text\\ninput`` line boundaries.
     """
     snap = Path(snapshot)
     if (snap / "vocab.json").is_file() and (snap / "merges.txt").is_file():
+        from tokenizers import pre_tokenizers
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, use_fast=True)
-        tokenizer_asset = verified_text_asset(tok.backend_tokenizer.to_str())
+        bt = tok.backend_tokenizer
+        if bt.pre_tokenizer is not None:
+            bt.pre_tokenizer = pre_tokenizers.Sequence(
+                [pre_tokenizers.Split("\n", behavior="isolated"), bt.pre_tokenizer]
+            )
+        tokenizer_asset = verified_text_asset(bt.to_str())
     elif (snap / "tokenizer.json").is_file():
         tokenizer_asset = verified_file_asset(snap / "tokenizer.json")
     else:
@@ -137,7 +155,12 @@ def _materialize_module_on_device(
                 submod._buffers[buf_name] = dst
                 allocated += dst.numel() * dst.element_size()
             else:
-                target_dtype = torch.float32 if full_name in float32_buffer_set else dtype
+                if buf.dtype in (torch.bool, torch.int32, torch.int64, torch.uint8):
+                    target_dtype = buf.dtype
+                elif full_name in float32_buffer_set:
+                    target_dtype = torch.float32
+                else:
+                    target_dtype = dtype
                 moved = persistent_empty(buf.shape, target_dtype, device)
                 moved.copy_(buf)
                 record_numeric_tensor(moved)
@@ -158,14 +181,37 @@ def _record_numeric_buffers(*items: Any) -> None:
                     record_numeric_tensor(val)
 
 
-def _session_identity(snap: Path, config: PreparationConfig) -> str:
+def _load_preset_speaker_table(enc_dim: int, device: torch.device) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Load the 9 CustomVoice [2048] BF16 preset speaker vectors when preparing a 1.7B core."""
+    magic = torch.tensor(PRESET_MAGIC_I16, device=device, dtype=torch.long)
+    dialects = torch.tensor(PRESET_DIALECT_IDS, device=device, dtype=torch.long)
+    if enc_dim != 2048 or not _PRESET_BUNDLE_PATH.is_file():
+        return None, dialects, magic
+    rows = []
+    with safe_open(str(_PRESET_BUNDLE_PATH), framework="pt", device="cpu") as f:
+        if not all(name in f.keys() for name in PRESET_SPEAKERS):  # noqa: SIM118
+            return None, dialects, magic
+        for name in PRESET_SPEAKERS:
+            t = f.get_tensor(name).to(torch.bfloat16).view(1, enc_dim)
+            rows.append(t)
+    stacked = torch.cat(rows, dim=0)
+    dst = persistent_empty(stacked.shape, torch.bfloat16, device)
+    dst.copy_(stacked)
+    record_numeric_tensor(dst)
+    return dst, dialects, magic
+
+
+def _session_identity(snap: Path, config: PreparationConfig, *, has_icl: bool, has_presets: bool) -> str:
     cfg_bytes = (snap / "config.json").read_bytes()
     payload = {
         "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
         "prefill_chunk": config.prefill_chunk,
         "max_context": config.max_context,
         "max_active": config.max_active,
-        "contract": "qwen3_tts.v2",
+        "max_ref_audio_samples": config.max_ref_audio_samples,
+        "has_icl": has_icl,
+        "has_presets": has_presets,
+        "contract": "qwen3_tts.v3",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -178,7 +224,7 @@ def prepare(
     progress=None,
     core_storage: Any = None,
 ) -> PreparedModel:
-    """Load Qwen3-TTS-12Hz-0.6B-Base inside CoreStorage, capture CUDA graphs, and return a PreparedModel."""
+    """Load Qwen3-TTS-12Hz inside CoreStorage, capture CUDA graphs, and return a PreparedModel."""
     config = config or PreparationConfig()
     snap = Path(snapshot).resolve()
     cfg = Qwen3TtsConfig.from_checkpoint(snap)
@@ -187,8 +233,10 @@ def prepare(
     max_active = config.max_active
     prefill_chunk = config.prefill_chunk
     max_ctx = config.max_context
+    max_ref_samples = config.max_ref_audio_samples
     vocab = cfg.vocab_size
     samples_per_step = cfg.speech_decoder.upsample_rate  # 1920
+    max_ref_frames = max_ref_samples // samples_per_step
 
     if core_storage is not None:
         state_pool = core_storage.device_allocate(
@@ -211,8 +259,17 @@ def prepare(
         state_pool = torch.zeros((max_active + 1, 512), device=device, dtype=torch.uint8)
         kv_pages = torch.zeros((max_ctx // PAGE_TOKENS, 1024), device=device, dtype=torch.uint8)
 
+    st_weights_path = snap / "speech_tokenizer" / "model.safetensors"
+    use_icl = (
+        bool(config.enable_icl)
+        and cfg.speech_encoder is not None
+        and SpeechTokenizer12HzEncoder.has_weights(st_weights_path)
+        and (prefill_chunk + 16 + max_ref_frames) <= max_ctx
+    )
+
     transient_ctx = core_storage.transient if core_storage is not None else nullcontext
     weights_bytes = 0
+    speech_encoder: SpeechTokenizer12HzEncoder | None = None
     with transient_ctx():
         talker = TalkerModel(cfg)
         talker.load_weights(snap / "model.safetensors")
@@ -228,7 +285,7 @@ def prepare(
         )
 
         decoder = SpeechTokenizer12HzDecoder(cfg.speech_decoder)
-        decoder.load_weights(snap / "speech_tokenizer" / "model.safetensors")
+        decoder.load_weights(st_weights_path)
         weights_bytes += _materialize_module_on_device(
             decoder,
             device=device,
@@ -236,7 +293,24 @@ def prepare(
             weight_buffers=("rvq_first_codebook", "rvq_rest_codebooks"),
             float32_buffers=("rope_cos", "rope_sin"),
         )
+
+        if use_icl and cfg.speech_encoder is not None:
+            speech_encoder = SpeechTokenizer12HzEncoder(
+                cfg.speech_encoder,
+                max_frames_25hz=max(1024, 2 * max_ref_frames + 32),
+            )
+            speech_encoder.load_weights(st_weights_path)
+            weights_bytes += _materialize_module_on_device(
+                speech_encoder,
+                device=device,
+                dtype=torch.float32,
+                weight_buffers=("sem_embed", "acous_embeds"),
+                float32_buffers=("rope_cos", "rope_sin"),
+            )
     release_unused()
+
+    preset_spk_embeds, preset_dialect_ids, preset_magic = _load_preset_speaker_table(cfg.speaker_enc_dim, device)
+    has_presets = preset_spk_embeds is not None
 
     # Precomputed RoPE caches and language lookup table on device.
     cos, sin = _build_rope_cache(max_ctx + 64, cfg.head_dim, cfg.rope_theta, device, torch.bfloat16)
@@ -246,25 +320,25 @@ def prepare(
     language_ids = torch.tensor([lid for _, lid in cfg.languages], device=device, dtype=torch.long)
     role_emb = talker.text_projection(
         talker.text_embedding(torch.tensor([[151644, 77091, 198]], device=device, dtype=torch.long))
-    ).detach().clone()  # [1, 3, 1024]
+    ).detach().clone()  # [1, 3, H]
     tts_pad_embed = talker.text_projection(
         talker.text_embedding(torch.tensor([[151671]], device=device, dtype=torch.long))
-    ).detach().clone()  # [1, 1, 1024]
+    ).detach().clone()  # [1, 1, H]
     tts_bos_embed = talker.text_projection(
         talker.text_embedding(torch.tensor([[151672]], device=device, dtype=torch.long))
-    ).detach().clone()  # [1, 1, 1024]
+    ).detach().clone()  # [1, 1, H]
     codec_think_emb = talker.codec_embedding(
         torch.tensor([[2154, 2156]], device=device, dtype=torch.long)
-    ).detach().clone()  # [1, 2, 1024]
+    ).detach().clone()  # [1, 2, H]
     codec_think_eos_emb = talker.codec_embedding(
         torch.tensor([[2157]], device=device, dtype=torch.long)
-    ).detach().clone()  # [1, 1, 1024]
+    ).detach().clone()  # [1, 1, H]
     codec_pad_emb = talker.codec_embedding(
         torch.tensor([[2148]], device=device, dtype=torch.long)
-    ).detach().clone()  # [1, 1, 1024]
+    ).detach().clone()  # [1, 1, H]
     codec_bos_emb = talker.codec_embedding(
         torch.tensor([[2149]], device=device, dtype=torch.long)
-    ).detach().clone()  # [1, 1, 1024]
+    ).detach().clone()  # [1, 1, H]
     suppress_mask = torch.ones((1, vocab), device=device, dtype=torch.bool)
     suppress_mask[:, :2048] = False
     suppress_mask[:, cfg.codec_eos_token_id] = False
@@ -288,15 +362,24 @@ def prepare(
     page_tables = torch.zeros((max_active, max_ctx // PAGE_TOKENS), device=device, dtype=torch.int32)
     request_pending_token = req_state.pending_token
 
-    # Reference audio encoder inputs and persistent speaker feature arena.
+    # Reference audio encoder inputs and persistent speaker/prosody feature arenas.
     feature_slots = max_active
-    audio_tensor = torch.zeros((1, 1, MAX_REF_AUDIO_SAMPLES), device=device, dtype=torch.float32)
+    audio_tensor = torch.zeros((1, 1, max_ref_samples), device=device, dtype=torch.float32)
     audio_length = torch.full((1,), cfg.speaker_sample_rate, device=device, dtype=torch.int32)
     audio_feature_slot = torch.zeros(1, device=device, dtype=torch.int32)
     audio_slot = torch.zeros(1, device=device, dtype=torch.int32)
     audio_generation = torch.zeros(1, device=device, dtype=torch.int64)
     audio_live_rows = torch.ones(1, device=device, dtype=torch.int32)
     audio_features = torch.zeros((feature_slots, cfg.speaker_enc_dim), device=device, dtype=torch.bfloat16)
+    audio_is_preset = torch.zeros(feature_slots, device=device, dtype=torch.int64)
+    audio_dialect_id = torch.zeros(feature_slots, device=device, dtype=torch.int64)
+
+    eff_max_ref_frames = max_ref_frames if speech_encoder is not None else 1
+    audio_ref_codes = torch.zeros((feature_slots, 16, eff_max_ref_frames), device=device, dtype=torch.long)
+    audio_ref_codec_embeds = torch.zeros(
+        (feature_slots, eff_max_ref_frames, cfg.hidden_size), device=device, dtype=torch.bfloat16
+    )
+    audio_ref_code_len = torch.zeros(feature_slots, device=device, dtype=torch.int64)
 
     # Audio output readback buffer [B, C, S] = [1, 1, 1920] float32.
     audio_pcm = torch.zeros((max_active, 1, samples_per_step), device=device, dtype=torch.float32)
@@ -371,6 +454,8 @@ def prepare(
         cp_cos,
         cp_sin,
         language_ids,
+        preset_dialect_ids,
+        preset_magic,
         role_emb,
         tts_pad_embed,
         tts_bos_embed,
@@ -383,11 +468,21 @@ def prepare(
         admit_bufs,
         prepared_admission.errors,
         audio_live_rows,
+        audio_is_preset,
+        audio_dialect_id,
+        audio_ref_codes,
+        audio_ref_code_len,
         pos_cursor,
         decode_step,
         trailing_text_ids,
         code_ring,
         ring_len,
+    )
+
+    max_inst_len = min(prefill_chunk + 6, max(16, max_ctx - 10 - (max_ref_frames if speech_encoder is not None else 0)))
+    max_talker_prefill = min(
+        max_ctx,
+        max_inst_len + 10 + (max_ref_frames if speech_encoder is not None else 0),
     )
 
     def _emit_audio_from_hidden(h_last: torch.Tensor) -> None:
@@ -404,7 +499,7 @@ def prepare(
         pcm = decoder(code_ring, valid_len=ring_len[0:1])[:, :, -samples_per_step:]  # [1, 1, 1920]
         audio_pcm.copy_(pcm)
         # Write output_samples into CompletionRecord word 7 (0 if status == 2 EOS, else 1920).
-        frame_idx = (frame_index & 1).long()  # [1]
+        frame_idx = (frame_index & 1).long()
         status = completion.records.index_select(0, frame_idx)[0, 0, 5]
         out_samples = torch.where(
             status == 2,
@@ -428,55 +523,237 @@ def prepare(
         audio_pcm.zero_()
 
     def run_audio_encode() -> None:
-        emb = speaker_encoder(audio_tensor, audio_length)  # [1, 1024] bf16
         slot = audio_feature_slot[0:1].long().clamp(0, feature_slots - 1)
+        ecapa_emb = speaker_encoder(audio_tensor, audio_length)  # [1, enc_dim] bf16
+
+        if preset_spk_embeds is not None:
+            s16 = (audio_tensor[0, 0, :8] * 32768.0).round().long()
+            magic_ok = ((s16[:7] - preset_magic).abs() <= 1).all() & (audio_length[0].long() >= 16)
+            raw_idx = (-s16[7] - 101 + 2) // 4
+            is_preset = (magic_ok & (raw_idx >= 0) & (raw_idx < len(PRESET_SPEAKERS))).view(1)
+            p_idx = raw_idx.clamp(0, len(PRESET_SPEAKERS) - 1).view(1)
+            p_emb = preset_spk_embeds.index_select(0, p_idx)
+            emb = torch.where(is_preset.view(1, 1), p_emb, ecapa_emb)
+            dialect_val = torch.where(is_preset, preset_dialect_ids.index_select(0, p_idx), torch.zeros_like(p_idx))
+            audio_is_preset.index_copy_(0, slot, is_preset.long())
+            audio_dialect_id.index_copy_(0, slot, dialect_val)
+        else:
+            is_preset = torch.zeros(1, device=device, dtype=torch.bool)
+            emb = ecapa_emb
+            audio_is_preset.index_copy_(0, slot, torch.zeros(1, device=device, dtype=torch.long))
+            audio_dialect_id.index_copy_(0, slot, torch.zeros(1, device=device, dtype=torch.long))
+
         audio_features.index_copy_(0, slot, emb)
+
+        if speech_encoder is not None:
+            s_idx = torch.arange(max_ref_samples, device=device, dtype=torch.long).view(1, 1, max_ref_samples)
+            valid_samples = audio_length[0:1].long().clamp(16, max_ref_samples).view(1, 1, 1)
+            pcm_masked = torch.where(s_idx < valid_samples, audio_tensor, torch.zeros_like(audio_tensor))
+            codes = speech_encoder(pcm_masked)  # [1, 16, max_ref_frames]
+            codec_embs = talker.code_predictor.embed_codes_sum(talker.codec_embedding, codes)
+            # Include 6 trailing zero-padded silence frames (~0.48 s) so ICL generation does not
+            # continue an unfinished final reference phoneme.
+            raw_frames = ((audio_length[0:1].long() + samples_per_step - 1) // samples_per_step + 6).clamp(
+                1, max_ref_frames
+            )
+            ref_len = torch.where(is_preset, torch.zeros_like(raw_frames), raw_frames)
+            audio_ref_codes.index_copy_(0, slot, codes)
+            audio_ref_codec_embeds.index_copy_(0, slot, codec_embs)
+            audio_ref_code_len.index_copy_(0, slot, ref_len)
+
         prepared_audio_completion()
 
     def run_prefill() -> None:
-        # Build Qwen3-TTS 10-token dual-track prefill sequence and stash trailing text tokens.
         t_ids = token_ids.clamp(0, cfg.text_vocab_size - 1).long()
         n_tok = query_lengths[0:1].long().clamp(1, prefill_chunk)
-        # Populate trailing_text_ids[0..n_tok-2] = t_ids[1..n_tok-1], [n_tok-1] = tts_eos (151673), rest tts_pad (151671).
-        trailing_text_ids.fill_(151671)
-        slot_idx = torch.arange(prefill_chunk - 1, device=device)
-        src_tokens = t_ids[1:]
-        eos_val = torch.full_like(src_tokens, 151673)
-        pad_val = torch.full_like(src_tokens, 151671)
-        tr_vals = torch.where(
-            slot_idx < (n_tok - 1),
-            src_tokens,
-            torch.where(slot_idx == (n_tok - 1), eos_val, pad_val),
-        )
-        trailing_text_ids[: prefill_chunk - 1].copy_(tr_vals)
-        trailing_text_ids[prefill_chunk - 1 : prefill_chunk].copy_(
-            torch.where(
-                n_tok == prefill_chunk,
-                torch.full((1,), 151673, device=device, dtype=torch.long),
-                torch.full((1,), 151671, device=device, dtype=torch.long),
-            )
-        )
+        t_idx = torch.arange(prefill_chunk, device=device, dtype=torch.long)
+        valid_tok = t_idx < n_tok
+        zero_1 = torch.zeros(1, device=device, dtype=torch.long)
 
         a_slot = audio_feature_slots[0:1].long().clamp(0, feature_slots - 1)
-        l_idx = language_indices[0:1].clamp(0, len(cfg.languages) - 1).long()
-        spk_emb = audio_features.index_select(0, a_slot).view(1, 1, -1)
-        lang_emb = talker.codec_embedding(language_ids.index_select(0, l_idx)).view(1, 1, -1)
-        first_text_emb = talker.text_projection(talker.text_embedding(t_ids[0:1])).view(1, 1, -1)
+        slot_preset = audio_is_preset.index_select(0, a_slot)  # [1]
+        slot_dialect = audio_dialect_id.index_select(0, a_slot)  # [1]
+        slot_ref_len = audio_ref_code_len.index_select(0, a_slot)  # [1]
 
-        codec_prefix = torch.cat([codec_think_emb, lang_emb, codec_think_eos_emb, spk_emb], dim=1)  # [1, 5, 1024]
+        # Parse optional `instructions` and `ref_text` segments from `t_ids[:n_tok]`:
+        # 1) Explicit ChatML `<|im_start|>user\n{inst}<|im_end|>\n...` (`t_ids[0] == 151644`).
+        is_chatml_inst = t_ids[0:1] == 151644
+        im_end_hits = (t_ids == 151645) & valid_tok
+        has_im_end = im_end_hits.any().view(1)
+        im_end_pos = torch.where(
+            has_im_end,
+            torch.where(im_end_hits, t_idx, prefill_chunk).amin().view(1),
+            zero_1,
+        )
+        after_im_end_idx = (im_end_pos + 1).clamp(0, prefill_chunk - 1)
+        has_nl_after_im_end = (t_ids.index_select(0, after_im_end_idx) == 198) & ((im_end_pos + 1) < n_tok)
+        chatml_inst_end = torch.where(has_nl_after_im_end, im_end_pos + 2, im_end_pos + 1)
+
+        rem_nl_hits = (t_ids == 198) & valid_tok & (t_idx >= chatml_inst_end)
+        has_rem_nl = rem_nl_hits.any().view(1)
+        rem_nl_pos = torch.where(
+            has_rem_nl,
+            torch.where(rem_nl_hits, t_idx, prefill_chunk).amin().view(1),
+            chatml_inst_end,
+        )
+
+        # 2) Plain Helios `\n`-joined lines (`{inst}\n{ref_text}\n{input}` or `{prefix}\n{input}`).
+        nl_hits = (t_ids == 198) & valid_tok
+        nl_count = nl_hits.long().sum().view(1)
+        nl1_pos = torch.where(
+            nl_count >= 1,
+            torch.where(nl_hits, t_idx, prefill_chunk).amin().view(1),
+            zero_1,
+        )
+        nl2_hits = nl_hits & (t_idx > nl1_pos)
+        nl2_pos = torch.where(
+            nl_count >= 2,
+            torch.where(nl2_hits, t_idx, prefill_chunk).amin().view(1),
+            zero_1,
+        )
+        has_plain_inst = (nl_count >= 2) | ((nl_count == 1) & (slot_preset == 1))
+        has_plain_ref = (slot_preset == 0) & (slot_ref_len > 0) & (nl_count >= 1)
+        plain_ref_start = torch.where(nl_count >= 2, nl1_pos + 1, zero_1)
+        plain_ref_end = torch.where(nl_count >= 2, nl2_pos, nl1_pos)
+        plain_tgt_start = torch.where(
+            nl_count >= 2,
+            nl2_pos + 1,
+            torch.where(nl_count == 1, nl1_pos + 1, zero_1),
+        )
+
+        has_inst = torch.where(is_chatml_inst, has_im_end, has_plain_inst)
+        inst_len = torch.where(
+            ~has_inst,
+            zero_1,
+            torch.where(is_chatml_inst, chatml_inst_end, nl1_pos + 5),
+        ).clamp(0, max_inst_len)
+
+        has_ref = torch.where(
+            is_chatml_inst,
+            has_rem_nl & (slot_preset == 0) & (slot_ref_len > 0),
+            has_plain_ref,
+        )
+        if speech_encoder is None:
+            has_ref = torch.zeros_like(has_ref)
+
+        ref_start = torch.where(is_chatml_inst, chatml_inst_end, plain_ref_start)
+        ref_end = torch.where(is_chatml_inst, rem_nl_pos, plain_ref_end)
+        ref_text_len = torch.where(has_ref, (ref_end - ref_start).clamp(min=0), zero_1)
+
+        tgt_start = torch.where(
+            is_chatml_inst,
+            torch.where(has_rem_nl, rem_nl_pos + 1, chatml_inst_end),
+            plain_tgt_start,
+        ).clamp(0, prefill_chunk - 1)
+        tgt_len = (n_tok - tgt_start).clamp(min=1)
+
+        # Build `inst_tok_ids` [max_inst_len]: `<|im_start|>user\n{inst}<|im_end|>\n`.
+        inst_pos = torch.arange(max_inst_len, device=device, dtype=torch.long)
+        chatml_tok = t_ids.index_select(0, inst_pos.clamp(0, prefill_chunk - 1))
+        plain_body_tok = t_ids.index_select(0, (inst_pos - 3).clamp(0, prefill_chunk - 1))
+        plain_wrapped_tok = torch.where(
+            inst_pos == 0,
+            torch.full_like(inst_pos, 151644),
+            torch.where(
+                inst_pos == 1,
+                torch.full_like(inst_pos, 872),
+                torch.where(
+                    inst_pos == 2,
+                    torch.full_like(inst_pos, 198),
+                    torch.where(
+                        inst_pos < (nl1_pos + 3),
+                        plain_body_tok,
+                        torch.where(
+                            inst_pos == (nl1_pos + 3),
+                            torch.full_like(inst_pos, 151645),
+                            torch.full_like(inst_pos, 198),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        inst_tok_ids = torch.where(is_chatml_inst, chatml_tok, plain_wrapped_tok)
+        inst_emb = talker.text_projection(talker.text_embedding(inst_tok_ids.unsqueeze(0)))  # [1, max_inst_len, H]
+
+        # Build unified `combined_text_ids` = [ref_text_ids, target_text_ids, tts_eos (151673), tts_pad (151671)...]
+        comb_cap = max_ctx + eff_max_ref_frames + 2
+        c_idx = torch.arange(comb_cap, device=device, dtype=torch.long)
+        ref_gather = t_ids.index_select(0, (ref_start + c_idx).clamp(0, prefill_chunk - 1))
+        tgt_gather = t_ids.index_select(0, (tgt_start + (c_idx - ref_text_len)).clamp(0, prefill_chunk - 1))
+        total_text = ref_text_len + tgt_len
+        combined_text_ids = torch.where(
+            c_idx < ref_text_len,
+            ref_gather,
+            torch.where(
+                c_idx < total_text,
+                tgt_gather,
+                torch.where(
+                    c_idx == total_text,
+                    torch.full_like(c_idx, 151673),
+                    torch.full_like(c_idx, 151671),
+                ),
+            ),
+        )
+
+        eff_ref_code_len = torch.where(has_ref, slot_ref_len, zero_1).clamp(0, eff_max_ref_frames)
+        t_codec = 1 + eff_ref_code_len  # [1] in 1 .. 1 + eff_max_ref_frames
+
+        # Populate `trailing_text_ids` [max_ctx] = combined_text_ids[t_codec : t_codec + max_ctx].
+        tr_idx = (t_codec + torch.arange(max_ctx, device=device, dtype=torch.long)).clamp(0, comb_cap - 1)
+        trailing_text_ids.copy_(combined_text_ids.index_select(0, tr_idx))
+
+        # Build fixed 9-token Talker role + codec header (with dialect override on Chinese presets).
+        l_idx = language_indices[0:1].clamp(0, len(cfg.languages) - 1).long()
+        base_lang_id = language_ids.index_select(0, l_idx)
+        eff_lang_id = torch.where((l_idx == 0) & (slot_dialect > 0), slot_dialect, base_lang_id)
+        spk_emb = audio_features.index_select(0, a_slot).view(1, 1, -1)
+        lang_emb = talker.codec_embedding(eff_lang_id).view(1, 1, -1)
+        codec_prefix = torch.cat([codec_think_emb, lang_emb, codec_think_eos_emb, spk_emb], dim=1)  # [1, 5, H]
         prefix_dual = tts_pad_embed.expand(1, 5, -1) + codec_prefix
         bos_dual = tts_bos_embed + codec_pad_emb
-        first_dual = first_text_emb + codec_bos_emb
-        x = torch.cat([role_emb, prefix_dual, bos_dual, first_dual], dim=1)  # [1, 10, 1024]
+        fixed_header_emb = torch.cat([role_emb, prefix_dual, bos_dual], dim=1)  # [1, 9, H]
+
+        # Build dual-track body [1, 1 + eff_max_ref_frames, H]:
+        # combined_text_emb[:1+eff_max_ref_frames] + [codec_bos_emb, slot_ref_codec_embeds]
+        body_cap = 1 + eff_max_ref_frames
+        body_text_emb = talker.text_projection(
+            talker.text_embedding(combined_text_ids[:body_cap].unsqueeze(0))
+        )
+        slot_ref_embs = audio_ref_codec_embeds.index_select(0, a_slot)  # [1, eff_max_ref_frames, H]
+        body_codec_emb = torch.cat([codec_bos_emb, slot_ref_embs], dim=1)  # [1, body_cap, H]
+        body_dual_emb = body_text_emb + body_codec_emb
+
+        # Pack [inst_emb[:inst_len], fixed_header_emb[:9], body_dual_emb[:t_codec]] contiguously at 0..valid_len-1.
+        staged = torch.cat([inst_emb, fixed_header_emb, body_dual_emb], dim=1)
+        p_idx = torch.arange(max_talker_prefill, device=device, dtype=torch.long)
+        src_idx = torch.where(p_idx < inst_len, p_idx, max_inst_len + (p_idx - inst_len)).clamp(
+            0, staged.shape[1] - 1
+        )
+        x = staged.index_select(1, src_idx)  # [1, max_talker_prefill, H]
+
+        valid_prefill_len = (inst_len + 9 + t_codec).clamp(10, max_talker_prefill)
 
         for i, layer in enumerate(talker.layers):
             x = layer(x, cos, sin, kv_cache=(kv_k[i], kv_v[i]), pos_offset=0)
-        h_last = talker.norm(x)[:, -1:, :]
+        last_pos = (valid_prefill_len - 1).clamp(0, max_talker_prefill - 1)
+        h_last = talker.norm(x.index_select(1, last_pos))  # [1, 1, H]
         logits = talker.codec_head(h_last[:, 0, :]).float()
         logits.masked_fill_(suppress_mask, -1e9)
         logits_buf.copy_(logits)
-        pos_cursor[0:1].fill_(10)
+        pos_cursor[0:1].copy_(valid_prefill_len)
         decode_step.zero_()
+
+        # Pre-warm vocoder ring buffer with trailing `min(eff_ref_code_len, 15)` ICL reference frames
+        # so the first generated frame transitions cleanly from reference acoustic context.
+        pre_warm = eff_ref_code_len.clamp(0, vocoder_window - 1)  # 0..15
+        slot_codes = audio_ref_codes.index_select(0, a_slot)  # [1, 16, eff_max_ref_frames]
+        w_idx = torch.arange(vocoder_window, device=device, dtype=torch.long)
+        ref_frame_idx = eff_ref_code_len - (vocoder_window - w_idx)
+        warm_valid = (ref_frame_idx >= 0) & (w_idx >= (vocoder_window - pre_warm))
+        gathered_codes = slot_codes.index_select(2, ref_frame_idx.clamp(0, eff_max_ref_frames - 1))
+        code_ring.copy_(torch.where(warm_valid.view(1, 1, vocoder_window), gathered_codes, torch.zeros_like(code_ring)))
+        ring_len[0:1].copy_(pre_warm)
+
         req_state.consumed_tokens[0:1].add_(query_lengths[0:1].long())
         prepared_sampling()
         _emit_audio_from_hidden(h_last)
@@ -634,7 +911,7 @@ def prepare(
         "decode_1": run_decode,
     }
 
-    identity = _session_identity(snap, config)
+    identity = _session_identity(snap, config, has_icl=speech_encoder is not None, has_presets=has_presets)
 
     class _PreparationSession:
         @staticmethod
@@ -681,6 +958,7 @@ def prepare(
         {"kind": p.CONTINUATION_STATE, "storage": continuation, "tokens_per_record": 1, "window_tokens": 0},
         c.history_region(buffers, "kv_pages", kv_pages, p.PAGED_KEY_VALUE),
     ]
+    supports_instructions = cfg.tts_model_size != "0b6"
     model_contract = c.model_contract(
         vocabulary=vocab,
         input_vocabulary=cfg.text_vocab_size,
@@ -692,8 +970,8 @@ def prepare(
             "feature_slots": feature_slots,
             "sample_rate": cfg.speaker_sample_rate,
             "channels": 1,
-            "max_samples": MAX_REF_AUDIO_SAMPLES,
-            "supports_ref_text": False,
+            "max_samples": max_ref_samples,
+            "supports_ref_text": speech_encoder is not None,
         },
         frontend={
             "tools": None,
@@ -709,7 +987,7 @@ def prepare(
             "speech": c.speech_frontend(
                 languages=LANGUAGES,
                 default_language="english",
-                supports_instructions=False,
+                supports_instructions=supports_instructions,
                 default_max_tokens_per_input_token=DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN,
                 default_max_tokens_offset=DEFAULT_MAX_TOKENS_OFFSET,
             ),
@@ -719,8 +997,8 @@ def prepare(
     frontend = prepare_frontend(snap, eos_token_ids=[cfg.codec_eos_token_id])
     assets = runtime_assets(snap)
     server_config = {
-        "model_id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-        "served_names": [RECIPE.served_model_name],
+        "model_id": config.model_id,
+        "served_names": [config.served_model_name],
         "identity": identity,
         "model_contract": model_contract,
         "max_sequence_tokens": max_ctx,
@@ -735,15 +1013,20 @@ def prepare(
     }
 
     free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-    weights_roots = {
+    weights_roots: dict[str, Any] = {
         "talker": talker,
         "speaker_encoder": speaker_encoder,
         "speech_decoder": decoder,
     }
+    component_names: list[str] = ["talker", "speaker_encoder", "speech_decoder"]
+    if speech_encoder is not None:
+        weights_roots["speech_encoder"] = speech_encoder
+        component_names.append("speech_encoder")
+
     return PreparedModel(
         rebuild_weights=declare_weights(
             weights_roots,
-            components=("talker", "speaker_encoder", "speech_decoder"),
+            components=tuple(component_names),
             layers=(),
         ),
         device=config.device,
@@ -767,6 +1050,11 @@ def prepare(
                     audio_tensor,
                     audio_pcm,
                     audio_features,
+                    audio_is_preset,
+                    audio_dialect_id,
+                    audio_ref_codes,
+                    audio_ref_codec_embeds,
+                    audio_ref_code_len,
                     code_ring,
                     last_embed_sum,
                     logits_buf,
@@ -778,6 +1066,10 @@ def prepare(
             talker,
             speaker_encoder,
             decoder,
+            speech_encoder,
+            preset_spk_embeds,
+            preset_dialect_ids,
+            preset_magic,
             req_state,
             admit_bufs,
             completion,
@@ -788,6 +1080,11 @@ def prepare(
             kv_k,
             kv_v,
             audio_features,
+            audio_is_preset,
+            audio_dialect_id,
+            audio_ref_codes,
+            audio_ref_codec_embeds,
+            audio_ref_code_len,
             audio_live_rows,
             pos_cursor,
             decode_step,
