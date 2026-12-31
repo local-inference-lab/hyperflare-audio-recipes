@@ -8,7 +8,11 @@ Audio and speech model recipes and preparation components for
 ## Repository layout
 
 - `hyperflare_audio_recipes/recipes/` — audio/speech model recipes registered
-  with `ignition.cli.main`.
+  with `ignition.cli.main`:
+  - `qwen3-tts-0.6b-base` (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `POST /v1/audio/speech` + zero-shot voice cloning).
+  - `wespeaker-voxceleb-resnet34-lm` (`pyannote/wespeaker-voxceleb-resnet34-LM`, stateless `GraphOperation::ENCODE` `256`-d speaker embeddings on `POST /v1/embeddings` in `BF16` and `b12x` `MXFP8`).
+  - `nemotron-3-diarization` (`nvidia/Nemotron-3-Diarization`, `8`-speaker `10 ms` Sortformer diarization in `BF16` and `b12x` `MXFP8` supporting both `--mode encode` `30.40 s` windows on `POST /v1/embeddings` and `--mode stream` stateful Arrival-Order Speaker Cache `AOSC` streaming on `WS /v1/realtime`).
+- `examples/diarize_with_flare.py` — zero-GPU streaming and batch speaker diarization client (`--mode {none,wespeaker,nemotron}`).
 - `hyperflare_audio_recipes/components/` — reusable CUDA-graph-safe audio
   preparation components.
 - `hyperflare_audio_recipes/parameters.py`,
