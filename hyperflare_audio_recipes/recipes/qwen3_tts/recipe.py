@@ -12,7 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
+from ignition.declaration import (
+    Checkpoint,
+    RankCosts,
+    RankUsage,
+    Recipe,
+    SamplingDefaults,
+)
 from ignition.parameters import RecipeParameters
 
 from hyperflare_audio_recipes.parameters import AudioStreamSpec
@@ -22,6 +28,8 @@ PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 4_096
 MAX_REF_AUDIO_SECONDS = 10
 MAX_REF_AUDIO_SAMPLES = STREAM_SPEC.sample_rate * MAX_REF_AUDIO_SECONDS
+DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 16
+DEFAULT_MAX_TOKENS_OFFSET = 32
 
 LANGUAGES = (
     "chinese",
@@ -36,9 +44,11 @@ LANGUAGES = (
     "russian",
 )
 
-# Exact safetensors bytes in Qwen/Qwen3-TTS-12Hz-0.6B-Base (~1.83 GiB talker + speaker encoder + 0.65 GiB tokenizer).
-_STORED_BYTES = 2_498_000_000
-_DEVICE_BYTES = 2_350_000_000
+# Exact safetensors bytes in Qwen/Qwen3-TTS-12Hz-0.6B-Base (1,829,344,272 B model.safetensors +
+# 682,293,092 B speech_tokenizer/model.safetensors) and retained GPU weight bytes after dropping
+# the unused speech-tokenizer encoder.
+_STORED_BYTES = 2_511_637_364
+_DEVICE_BYTES = 2_285_398_916
 
 
 @dataclass(frozen=True)
@@ -58,12 +68,18 @@ def prepare(
     ranks=None,
 ):
     """Prepare captured INIT, PREFILL, and DECODE graphs for Qwen3-TTS-12Hz."""
-    from .bootstrap import PreparationConfig, prepare as prepare_model
+    from .bootstrap import PreparationConfig
+    from .bootstrap import prepare as prepare_model
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Qwen3-TTS preparation supports one local GPU")
-    del compile_forwards, kernel_cache, retain_graphs
-    return prepare_model(snapshot, PreparationConfig(), progress=progress, core_storage=core_storage)
+    del compile_forwards, kernel_cache
+    return prepare_model(
+        snapshot,
+        PreparationConfig(retain_graphs=bool(retain_graphs)),
+        progress=progress,
+        core_storage=core_storage,
+    )
 
 
 def usage(prepared):
@@ -86,7 +102,7 @@ RECIPE = Recipe(
         Checkpoint(
             alias="qwen3-tts-0.6b-base",
             repository="Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-            revision="main",
+            revision="5d83992436eae1d760afd27aff78a71d676296fc",
             architecture="Qwen3TTSForConditionalGeneration",
             stored_bytes=_STORED_BYTES,
             device_bytes=_DEVICE_BYTES,
