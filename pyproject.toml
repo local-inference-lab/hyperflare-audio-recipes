@@ -41,6 +41,9 @@ flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.g
 [tool.setuptools.packages.find]
 include = ["hyperflare_audio_recipes*"]
 
+[tool.setuptools.package-data]
+"hyperflare_audio_recipes.recipes.qwen3_tts" = ["*.safetensors"]
+
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"
 pythonpath = ["."]
