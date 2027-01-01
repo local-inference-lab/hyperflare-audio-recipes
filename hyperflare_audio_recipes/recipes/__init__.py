@@ -3,11 +3,13 @@
 
 """Audio and speech model recipe registry."""
 
+from .chatterbox import RECIPE as CHATTERBOX
 from .qwen3_tts import RECIPE as QWEN3_TTS_0B6_BASE
 
 
 def recipes() -> dict:
     """Return the registered audio/speech recipes keyed by alias."""
     return {
+        "chatterbox": CHATTERBOX,
         "qwen3-tts-0.6b-base": QWEN3_TTS_0B6_BASE,
     }

@@ -16,13 +16,26 @@ Audio and speech model recipes and preparation components for
   and the `ignition-audio` CLI entrypoint.
 - `tests/` — CPU contract/unit tests and CUDA/serving integration tests.
 
+## Registered recipes
+
+- `chatterbox` (`ResembleAI/chatterbox@5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18`) — 24 kHz
+  English zero-shot voice-cloning speech synthesis with `AUDIO_ENCODE`
+  (`/v1/audio/voices`, inline `ref_audio` up to 10.0 s, and built-in `conds.pt`
+  preset marker WAV across 8 voice feature slots), runtime `exaggeration` and
+  `cfg_weight` `core_parameters`, paired `[cond, uncond]` Llama-3 `T3` guidance,
+  10-step `S3Gen` causal flow + FP32 `HiFTGenerator`, `--max-concurrency`
+  multi-stream batching (default `4`, up to `8`), and `--quantization {bf16,mxfp8}`.
+- `qwen3-tts-0.6b-base` (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`) — 24 kHz 10-language
+  zero-shot speaker-embedding speech synthesis.
+
 ## Usage
 
 Install dependencies and export a runtime core:
 
 ```sh
 uv sync --extra test
-.venv/bin/ignition-audio export RECIPE --gpus 0
+.venv/bin/ignition-audio export chatterbox --gpus 0
+.venv/bin/ignition-audio export chatterbox --quantization mxfp8 --max-concurrency 8 --gpus 0
 ```
 
 Serve the exported core with the native `flare` binary from
