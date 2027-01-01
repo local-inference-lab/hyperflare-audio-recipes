@@ -9,8 +9,10 @@ from hyperflare_audio_recipes.parameters import AudioStreamSpec
 from hyperflare_audio_recipes.recipes import recipes
 
 
-def test_recipe_registry_is_dict():
-    assert isinstance(recipes(), dict)
+def test_recipe_registry_contains_registered_recipes():
+    reg = recipes()
+    assert isinstance(reg, dict)
+    assert {"kokoro-82m", "qwen3-tts-0.6b-base"}.issubset(reg.keys())
 
 
 def test_audio_stream_spec_validation():
