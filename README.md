@@ -34,6 +34,7 @@ uv sync --extra test
 # Or the smaller variant:
 .venv/bin/ignition-audio export cohere-transcribe-2-nano --gpus 0
 # Pass --max-concurrency N (1..=16, default 8) to override concurrent stream capacity.
+# Pass --prefill-chunk-size N (multiples of 64 in 64..=512, default 64) to tune prefill chunking.
 ```
 
 Serve the exported core with the native `flare` binary from
@@ -66,14 +67,19 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 #### Scope and limitations
 
 - Audio input is WAV only, single clip per request, `16` to `560,000` samples
-  at 16 kHz mono (up to `35` seconds).
+  at 16 kHz mono (up to `35` seconds). Clips shorter than `320` samples
+  (`20 ms`, fewer than `2` hop-aligned mel frames, where per-feature mean
+  normalization removes single-frame signal) succeed with an empty transcript
+  rather than emitting hallucinated tokens.
 - Single-GPU multi-stream cores (`max_concurrency` default `8`, configurable
-  `1..=16` via `--max-concurrency`, `feature_slots >= 16`) with
-  `page_tokens == 64` and `context == 576` tokens (9 pages per stream holding
-  `5` host prompt tokens, `1` in-graph prepended decoder start token, and a
-  duration-scaled default generation cap of `ceil(duration_s * 14) + 16` — at
-  most `506` generated tokens for a 35 s clip, keeping total sequence length
-  within the checkpoint's `512`-token `max_length`).
+  `1..=16` via `--max-concurrency`; `prefill_chunk_size` default `64`,
+  configurable as multiples of `64` in `64..=512` via `--prefill-chunk-size`;
+  `feature_slots >= 16`) with `page_tokens == 64` and `context == 576` tokens
+  (9 pages per stream holding `5` host prompt tokens, `1` in-graph prepended
+  decoder start token, and a duration-scaled default generation cap of
+  `ceil(duration_s * 14) + 16` — at most `506` generated tokens for a 35 s clip,
+  keeping total sequence length within the checkpoint's `512`-token
+  `max_length`).
 - Response formats: `json`, `text`, and `verbose_json`, plus SSE streaming for
   `json`. `srt`, `vtt`, and `diarized_json` are unsupported.
 - Unsupported features rejected with HTTP 400: `timestamp_granularities` (word

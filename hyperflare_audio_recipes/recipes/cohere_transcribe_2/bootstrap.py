@@ -53,6 +53,7 @@ from .recipe import (
     COHERE_LANGUAGES,
     COHERE_MAX_ENCODER_FRAMES,
     COHERE_MAX_SAMPLES,
+    COHERE_MIN_SIGNAL_SAMPLES,
     COHERE_PROMPT_TEMPLATE,
     COHERE_SAMPLE_RATE,
     DEFAULT_FEATURE_SLOTS,
@@ -62,6 +63,7 @@ from .recipe import (
     EOS_TOKEN_ID,
     MAX_CONCURRENCY_LIMIT,
     MAX_CONTEXT_TOKENS,
+    MAX_PREFILL_CHUNK_TOKENS,
     PAGE_TOKENS,
     PREFILL_CHUNK_TOKENS,
     SAMPLING_DEFAULTS,
@@ -109,16 +111,23 @@ class PreparationConfig(BasePreparationConfig):
     feature_slots: int = DEFAULT_FEATURE_SLOTS
 
     def __post_init__(self) -> None:
-        if self.prefill_chunk <= 0:
-            raise ValueError(f"prefill_chunk must be positive, got {self.prefill_chunk}")
+        if (
+            type(self.prefill_chunk) is not int
+            or not (PAGE_TOKENS <= self.prefill_chunk <= MAX_PREFILL_CHUNK_TOKENS)
+            or self.prefill_chunk % PAGE_TOKENS != 0
+        ):
+            raise ValueError(
+                f"prefill_chunk must be a multiple of {PAGE_TOKENS} in "
+                f"[{PAGE_TOKENS}, {MAX_PREFILL_CHUNK_TOKENS}], got {self.prefill_chunk!r}"
+            )
         if self.max_context < PAGE_TOKENS or self.max_context % PAGE_TOKENS != 0:
             raise ValueError(
                 f"max_context must be a positive multiple of {PAGE_TOKENS}, got {self.max_context}"
             )
-        if self.prefill_chunk > self.max_context:
+        if self.prefill_chunk > self.max_context - PAGE_TOKENS:
             raise ValueError(
                 f"prefill_chunk ({self.prefill_chunk}) must not exceed "
-                f"max_context ({self.max_context})"
+                f"max_context - {PAGE_TOKENS} ({self.max_context - PAGE_TOKENS})"
             )
         if type(self.max_active) is not int or not 1 <= self.max_active <= MAX_CONCURRENCY_LIMIT:
             raise ValueError(
@@ -127,6 +136,69 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.feature_slots < 1:
             raise ValueError(f"feature_slots must be positive, got {self.feature_slots}")
+
+
+def expected_state_row_capacity(max_active: int) -> int:
+    """Return the exact ``STATE_ROWS`` capacity allocated for ``max_active``."""
+    if type(max_active) is not int or not 1 <= max_active <= MAX_CONCURRENCY_LIMIT:
+        raise ValueError(
+            f"max_active must be an integer in [1, {MAX_CONCURRENCY_LIMIT}], got {max_active!r}"
+        )
+    # Helios reserves max_active + 1 execution STATE_ROWS (width 1); any surplus
+    # enables prefix-cache snapshot/restore slots.
+    return max_active + 1
+
+
+def expected_input_buffer_shapes(
+    max_active: int,
+    *,
+    prefill_chunk: int = PREFILL_CHUNK_TOKENS,
+    max_context: int = MAX_CONTEXT_TOKENS,
+) -> dict[str, tuple[int, ...]]:
+    """Return the exact Helios input buffer shapes allocated by ``prepare()``."""
+    if type(max_active) is not int or not 1 <= max_active <= MAX_CONCURRENCY_LIMIT:
+        raise ValueError(
+            f"max_active must be an integer in [1, {MAX_CONCURRENCY_LIMIT}], got {max_active!r}"
+        )
+    if (
+        type(prefill_chunk) is not int
+        or not (PAGE_TOKENS <= prefill_chunk <= MAX_PREFILL_CHUNK_TOKENS)
+        or prefill_chunk % PAGE_TOKENS != 0
+    ):
+        raise ValueError(
+            f"prefill_chunk must be a multiple of {PAGE_TOKENS} in "
+            f"[{PAGE_TOKENS}, {MAX_PREFILL_CHUNK_TOKENS}], got {prefill_chunk!r}"
+        )
+    if (
+        type(max_context) is not int
+        or max_context < PAGE_TOKENS
+        or max_context % PAGE_TOKENS != 0
+    ):
+        raise ValueError(
+            f"max_context must be a positive multiple of {PAGE_TOKENS}, got {max_context!r}"
+        )
+    if prefill_chunk > max_context - PAGE_TOKENS:
+        raise ValueError(
+            f"prefill_chunk ({prefill_chunk}) must not exceed "
+            f"max_context - {PAGE_TOKENS} ({max_context - PAGE_TOKENS})"
+        )
+    record_slots = request_capacity(max_active)
+    pages_per_seq = max_context // PAGE_TOKENS
+    return {
+        "row_slot_ids": (record_slots,),
+        "row_generations": (record_slots,),
+        "live_rows": (1,),
+        "query_lengths": (record_slots,),
+        "sample_enabled": (record_slots,),
+        "token_ids": (prefill_chunk,),
+        "audio_feature_slots": (record_slots,),
+        "page_tables": (record_slots, pages_per_seq),
+        "audio_tensor": (1, COHERE_CHANNELS, COHERE_MAX_SAMPLES),
+        "audio_length": (1,),
+        "audio_feature_slot": (1,),
+        "audio_slot": (1,),
+        "audio_generation": (1,),
+    }
 
 
 def runtime_assets(snapshot: str | Path) -> dict[str, dict[str, str]]:
@@ -275,6 +347,170 @@ def _record_numeric_buffers(*items: Any) -> None:
                     record_numeric_tensor(val)
 
 
+def _commit_audio_encode_state(
+    *,
+    ck: torch.Tensor,
+    cv: torch.Tensor,
+    valid_enc_frames: torch.Tensor,
+    audio_length: torch.Tensor,
+    audio_slot: torch.Tensor,
+    audio_generation: torch.Tensor,
+    audio_feature_slot: torch.Tensor,
+    audio_live_rows: torch.Tensor,
+    req_status: torch.Tensor,
+    req_generation: torch.Tensor,
+    cross_kv_k: torch.Tensor,
+    cross_kv_v: torch.Tensor,
+    cross_enc_lengths: torch.Tensor,
+    cross_audio_valid: torch.Tensor,
+    record_slots: int,
+    feature_slots: int,
+) -> None:
+    """Commit projected cross-KV state only for live, generation-matched audio slots."""
+    raw_req_slot = audio_slot[0:1].long()
+    req_in_range = (raw_req_slot >= 0) & (raw_req_slot < record_slots)
+    safe_req_slot = raw_req_slot.clamp(0, record_slots - 1)
+    req_st = req_status.index_select(0, safe_req_slot)
+    req_gen = req_generation.index_select(0, safe_req_slot)
+    raw_feat_slot = audio_feature_slot[0:1].long()
+    valid_audio = (
+        (raw_feat_slot >= 0)
+        & (raw_feat_slot < feature_slots)
+        & req_in_range
+        & (req_st == 1)
+        & (req_gen == audio_generation[0:1])
+        & (audio_live_rows > 0)
+    )
+    safe_slot = raw_feat_slot.clamp(0, feature_slots - 1)
+    prev_ck = cross_kv_k.index_select(0, safe_slot)
+    prev_cv = cross_kv_v.index_select(0, safe_slot)
+    prev_len = cross_enc_lengths.index_select(0, safe_slot)
+    prev_valid = cross_audio_valid.index_select(0, safe_slot)
+    audio_has_signal = audio_length[0:1].long() >= COHERE_MIN_SIGNAL_SAMPLES
+    mask_5d = valid_audio.view(1, 1, 1, 1, 1)
+    cross_kv_k.index_copy_(0, safe_slot, torch.where(mask_5d, ck, prev_ck))
+    cross_kv_v.index_copy_(0, safe_slot, torch.where(mask_5d, cv, prev_cv))
+    cross_enc_lengths.index_copy_(
+        0,
+        safe_slot,
+        torch.where(valid_audio, valid_enc_frames.long(), prev_len),
+    )
+    cross_audio_valid.index_copy_(
+        0,
+        safe_slot,
+        torch.where(valid_audio, audio_has_signal, prev_valid),
+    )
+
+
+def _run_prefill_step(
+    *,
+    text_decoder: Any,
+    decoder_start_token: torch.Tensor,
+    decoder_start_token_id: int,
+    max_length: int,
+    max_ctx: int,
+    prefill_chunk: int,
+    prefill_seq_len: int,
+    vocab: int,
+    record_slots: int,
+    feature_slots: int,
+    row_slot_ids: torch.Tensor,
+    row_generations: torch.Tensor,
+    live_rows: torch.Tensor,
+    token_ids: torch.Tensor,
+    query_lengths: torch.Tensor,
+    audio_feature_slots: torch.Tensor,
+    req_status: torch.Tensor,
+    req_generation: torch.Tensor,
+    req_consumed_tokens: torch.Tensor,
+    request_pending_token: torch.Tensor,
+    pos_cursor: torch.Tensor,
+    active_audio_slot: torch.Tensor,
+    has_audio_slot: torch.Tensor,
+    cross_kv_k: torch.Tensor,
+    cross_kv_v: torch.Tensor,
+    cross_enc_lengths: torch.Tensor,
+    cross_audio_valid: torch.Tensor,
+    self_kv_k: torch.Tensor,
+    self_kv_v: torch.Tensor,
+    eos_only_logits: torch.Tensor,
+    logits_buf: torch.Tensor,
+) -> None:
+    """Execute one CUDA-graph-safe prefill step with audio-binding and overflow guards."""
+    raw_slot = row_slot_ids[0:1].long()
+    in_range = (raw_slot >= 0) & (raw_slot < record_slots)
+    slot = raw_slot.clamp(0, record_slots - 1)
+    st = req_status.index_select(0, slot)
+    gen = req_generation.index_select(0, slot)
+
+    t_ids = token_ids.clamp(0, vocab - 1).long()
+    n_tok = query_lengths[0:1].long().clamp(1, prefill_chunk)
+
+    cur_pos = pos_cursor.index_select(0, slot)
+    a_slot = audio_feature_slots[0:1].long()
+    valid_slot = (a_slot >= 0) & (a_slot < feature_slots)
+    prev_has_audio = has_audio_slot.index_select(0, slot)
+    audio_bound = valid_slot | ((cur_pos > 0) & prev_has_audio)
+    # Fail closed if prepending decoder_start_token_id would push the chunk past prefill_seq_len.
+    needs_start_raw = (cur_pos == 0) & (t_ids[0:1] != decoder_start_token_id)
+    prompt_overflow = needs_start_raw & (n_tok >= prefill_seq_len)
+    active = (
+        (live_rows[0:1] > 0)
+        & in_range
+        & (st == 1)
+        & (gen == row_generations[0:1])
+        & audio_bound
+        & (~prompt_overflow)
+    )
+
+    safe_slot = a_slot.clamp(0, feature_slots - 1)
+    prev_a_slot = active_audio_slot.index_select(0, slot)
+    chosen_a_slot = torch.where(active & valid_slot, safe_slot, prev_a_slot)
+    active_audio_slot.index_copy_(0, slot, chosen_a_slot)
+    has_audio_slot.index_copy_(0, slot, prev_has_audio | (active & valid_slot))
+
+    slot_ck = cross_kv_k.index_select(0, chosen_a_slot)[0]
+    slot_cv = cross_kv_v.index_select(0, chosen_a_slot)[0]
+    slot_enc_len = cross_enc_lengths.index_select(0, chosen_a_slot)
+    slot_audio_valid = cross_audio_valid.index_select(0, chosen_a_slot)
+
+    # Prepend `decoder_start_token_id` in graph when starting a sequence without it.
+    needs_start = active & needs_start_raw
+    prepended = torch.cat([decoder_start_token, t_ids[:-1]], dim=0)
+    seq_tokens = torch.where(needs_start, prepended, t_ids)
+    eff_len = torch.where(needs_start, (n_tok + 1).clamp(max=prefill_seq_len), n_tok)
+
+    raw_logits = text_decoder.prefill(
+        seq_tokens,
+        self_kv_k,
+        self_kv_v,
+        slot_ck,
+        slot_cv,
+        slot_enc_len,
+        pos_cursor,
+        eff_len,
+        slot=slot,
+        active=active,
+    )
+    at_limit = (cur_pos + eff_len) >= max_length
+    force_eos = at_limit | (~slot_audio_valid) | (~audio_bound) | prompt_overflow
+    logits_buf[0:1].copy_(
+        torch.where(force_eos.unsqueeze(1), eos_only_logits[0:1], raw_logits)
+    )
+
+    pos_step = torch.where(active, eff_len, torch.zeros_like(eff_len))
+    consumed_step = torch.where(active, n_tok, torch.zeros_like(n_tok))
+    pos_cursor.index_copy_(0, slot, (cur_pos + pos_step).clamp(max=max_ctx))
+    prev_pending = request_pending_token.index_select(0, slot)
+    request_pending_token.index_copy_(
+        0,
+        slot,
+        torch.where(active, torch.full_like(prev_pending, -1), prev_pending),
+    )
+    prev_consumed = req_consumed_tokens.index_select(0, slot)
+    req_consumed_tokens.index_copy_(0, slot, prev_consumed + consumed_step)
+
+
 def _session_identity(
     snap: Path,
     config: PreparationConfig,
@@ -294,7 +530,7 @@ def _session_identity(
         "max_context": config.max_context,
         "max_active": config.max_active,
         "feature_slots": max(config.feature_slots, request_capacity(config.max_active)),
-        "contract": "cohere_transcribe_2.v2",
+        "contract": "cohere_transcribe_2.v3",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -316,23 +552,29 @@ def prepare(
 
     max_active = config.max_active
     record_slots = request_capacity(max_active)
+    state_row_capacity = expected_state_row_capacity(max_active)
     prefill_chunk = config.prefill_chunk
-    prefill_seq_len = prefill_chunk + 1
+    prefill_seq_len = prefill_chunk
     max_ctx = config.max_context
     feature_slots = max(config.feature_slots, record_slots)
     vocab = cfg.vocab_size
     pages_per_seq = max_ctx // PAGE_TOKENS
     pages = max_active * pages_per_seq
     decode_batches = decode_batch_capacities(max_active)
+    input_shapes = expected_input_buffer_shapes(
+        max_active,
+        prefill_chunk=prefill_chunk,
+        max_context=max_ctx,
+    )
 
     if core_storage is not None:
         state_pool = core_storage.device_allocate(
             "continuations",
-            (record_slots + 1, 512),
+            (state_row_capacity, 512),
             torch.uint8,
             group="STATE_ROWS",
-            maximum=record_slots + 1,
-            units=record_slots + 1,
+            maximum=state_row_capacity,
+            units=state_row_capacity,
         )
         kv_pages = core_storage.device_allocate(
             "kv_pages",
@@ -343,7 +585,7 @@ def prepare(
             units=pages,
         )
     else:
-        state_pool = torch.zeros((record_slots + 1, 512), device=device, dtype=torch.uint8)
+        state_pool = torch.zeros((state_row_capacity, 512), device=device, dtype=torch.uint8)
         kv_pages = torch.zeros((pages, 1024), device=device, dtype=torch.uint8)
 
     transient_ctx = core_storage.transient if core_storage is not None else nullcontext
@@ -375,7 +617,7 @@ def prepare(
         dtype=torch.int64,
     )
     eos_only_logits = torch.full(
-        (max_active, vocab),
+        (record_slots, vocab),
         -float("inf"),
         device=device,
         dtype=torch.float32,
@@ -391,28 +633,36 @@ def prepare(
     frame_index = torch.zeros(1, device=device, dtype=torch.int32)
     submission_sequence = torch.zeros(1, device=device, dtype=torch.int64)
 
-    row_slot_ids = torch.zeros(max_active, device=device, dtype=torch.int32)
-    row_generations = torch.zeros(max_active, device=device, dtype=torch.int64)
-    live_rows = torch.ones(1, device=device, dtype=torch.int32)
-    query_lengths = torch.ones(max_active, device=device, dtype=torch.int32)
-    sample_enabled = torch.ones(max_active, device=device, dtype=torch.int32)
-    token_ids = torch.zeros(prefill_chunk, device=device, dtype=torch.int32)
-    audio_feature_slots = torch.zeros(max_active, device=device, dtype=torch.int32)
-    page_tables = torch.zeros((max_active, pages_per_seq), device=device, dtype=torch.int32)
+    row_slot_ids = torch.zeros(input_shapes["row_slot_ids"], device=device, dtype=torch.int32)
+    row_generations = torch.zeros(input_shapes["row_generations"], device=device, dtype=torch.int64)
+    live_rows = torch.ones(input_shapes["live_rows"], device=device, dtype=torch.int32)
+    query_lengths = torch.ones(input_shapes["query_lengths"], device=device, dtype=torch.int32)
+    sample_enabled = torch.ones(input_shapes["sample_enabled"], device=device, dtype=torch.int32)
+    token_ids = torch.zeros(input_shapes["token_ids"], device=device, dtype=torch.int32)
+    audio_feature_slots = torch.zeros(
+        input_shapes["audio_feature_slots"], device=device, dtype=torch.int32
+    )
+    page_tables = torch.zeros(input_shapes["page_tables"], device=device, dtype=torch.int32)
     request_pending_token = req_state.pending_token
-    row_arange = torch.arange(max_active, device=device, dtype=torch.int64)
+    row_arange = torch.arange(record_slots, device=device, dtype=torch.int64)
     slot_arange = torch.arange(record_slots, device=device, dtype=torch.int64)
 
     audio_tensor = torch.zeros(
-        (1, COHERE_CHANNELS, COHERE_MAX_SAMPLES),
+        input_shapes["audio_tensor"],
         device=device,
         dtype=torch.float32,
     )
     # Seed warmup with one second of audio so capture exercises a non-empty mel/subsampling path.
-    audio_length = torch.full((1,), COHERE_SAMPLE_RATE, device=device, dtype=torch.int32)
-    audio_feature_slot = torch.zeros(1, device=device, dtype=torch.int32)
-    audio_slot = torch.zeros(1, device=device, dtype=torch.int32)
-    audio_generation = torch.zeros(1, device=device, dtype=torch.int64)
+    audio_length = torch.full(
+        input_shapes["audio_length"], COHERE_SAMPLE_RATE, device=device, dtype=torch.int32
+    )
+    audio_feature_slot = torch.zeros(
+        input_shapes["audio_feature_slot"], device=device, dtype=torch.int32
+    )
+    audio_slot = torch.zeros(input_shapes["audio_slot"], device=device, dtype=torch.int32)
+    audio_generation = torch.zeros(
+        input_shapes["audio_generation"], device=device, dtype=torch.int64
+    )
     audio_live_rows = torch.ones(1, device=device, dtype=torch.int32)
 
     # Cross-attention caches use all decoder attention heads (`num_attention_heads`).
@@ -429,6 +679,7 @@ def prepare(
     )
     cross_kv_v = torch.zeros_like(cross_kv_k)
     cross_enc_lengths = torch.zeros(feature_slots, device=device, dtype=torch.int64)
+    cross_audio_valid = torch.zeros(feature_slots, device=device, dtype=torch.bool)
 
     # Self-attention uses grouped-query KV heads and reserves slot `max_ctx` as a sacrificial sink.
     self_kv_k = torch.zeros(
@@ -446,7 +697,8 @@ def prepare(
 
     pos_cursor = torch.zeros(record_slots, device=device, dtype=torch.int64)
     active_audio_slot = torch.zeros(record_slots, device=device, dtype=torch.int64)
-    logits_buf = torch.zeros((max_active, vocab), device=device, dtype=torch.float32)
+    has_audio_slot = torch.zeros(record_slots, device=device, dtype=torch.bool)
+    logits_buf = torch.zeros((record_slots, vocab), device=device, dtype=torch.float32)
 
     admissions: dict[int, PreparedAdmission] = {}
     for b in decode_batches:
@@ -507,13 +759,15 @@ def prepare(
         snap_comp.prepare()
         snapshots[b] = snap_comp
 
-    memory_capacity = torch.tensor([record_slots + 1, pages], device=device, dtype=torch.int64)
+    memory_capacity = torch.tensor([state_row_capacity, pages], device=device, dtype=torch.int64)
     _record_numeric_buffers(
         decoder_start_token,
         eos_only_logits,
         pos_cursor,
         active_audio_slot,
+        has_audio_slot,
         cross_enc_lengths,
+        cross_audio_valid,
         audio_live_rows,
         row_arange,
         slot_arange,
@@ -543,6 +797,7 @@ def prepare(
             adm.apply(errors)
             pos_cursor.masked_fill_(reset_mask, 0)
             active_audio_slot.masked_fill_(reset_mask, 0)
+            has_audio_slot.masked_fill_(reset_mask, False)
             self_kv_k.masked_fill_(reset_mask.view(1, record_slots, 1, 1, 1), 0)
             self_kv_v.masked_fill_(reset_mask.view(1, record_slots, 1, 1, 1), 0)
 
@@ -562,89 +817,60 @@ def prepare(
     def run_audio_encode() -> None:
         enc_mem, valid_enc_frames = audio_encoder(audio_tensor[:, 0, :], audio_length)
         ck, cv = text_decoder.project_cross_kv(enc_mem)
-        raw_slot = audio_feature_slot[0:1].long()
-        valid_audio = (
-            (raw_slot >= 0)
-            & (raw_slot < feature_slots)
-            & (audio_slot[0:1] >= 0)
-            & (audio_live_rows > 0)
-        )
-        safe_slot = raw_slot.clamp(0, feature_slots - 1)
-        prev_ck = cross_kv_k.index_select(0, safe_slot)
-        prev_cv = cross_kv_v.index_select(0, safe_slot)
-        prev_len = cross_enc_lengths.index_select(0, safe_slot)
-        mask_5d = valid_audio.view(1, 1, 1, 1, 1)
-        cross_kv_k.index_copy_(0, safe_slot, torch.where(mask_5d, ck, prev_ck))
-        cross_kv_v.index_copy_(0, safe_slot, torch.where(mask_5d, cv, prev_cv))
-        cross_enc_lengths.index_copy_(
-            0,
-            safe_slot,
-            torch.where(valid_audio, valid_enc_frames.long(), prev_len),
+        _commit_audio_encode_state(
+            ck=ck,
+            cv=cv,
+            valid_enc_frames=valid_enc_frames,
+            audio_length=audio_length,
+            audio_slot=audio_slot,
+            audio_generation=audio_generation,
+            audio_feature_slot=audio_feature_slot,
+            audio_live_rows=audio_live_rows,
+            req_status=req_state.status,
+            req_generation=req_state.generation,
+            cross_kv_k=cross_kv_k,
+            cross_kv_v=cross_kv_v,
+            cross_enc_lengths=cross_enc_lengths,
+            cross_audio_valid=cross_audio_valid,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
         )
         prepared_audio_completion()
 
     def run_prefill() -> None:
-        raw_slot = row_slot_ids[0:1].long()
-        in_range = (raw_slot >= 0) & (raw_slot < record_slots)
-        slot = raw_slot.clamp(0, record_slots - 1)
-        st = req_state.status.index_select(0, slot)
-        gen = req_state.generation.index_select(0, slot)
-        active = (live_rows[0:1] > 0) & in_range & (st == 1) & (gen == row_generations[0:1])
-
-        t_ids = token_ids.clamp(0, vocab - 1).long()
-        n_tok = query_lengths[0:1].long().clamp(1, prefill_chunk)
-
-        a_slot = audio_feature_slots[0:1].long()
-        valid_slot = (a_slot >= 0) & (a_slot < feature_slots)
-        safe_slot = a_slot.clamp(0, feature_slots - 1)
-        prev_a_slot = active_audio_slot.index_select(0, slot)
-        chosen_a_slot = torch.where(active & valid_slot, safe_slot, prev_a_slot)
-        active_audio_slot.index_copy_(0, slot, chosen_a_slot)
-
-        slot_ck = cross_kv_k.index_select(0, chosen_a_slot)[0]
-        slot_cv = cross_kv_v.index_select(0, chosen_a_slot)[0]
-        slot_enc_len = cross_enc_lengths.index_select(0, chosen_a_slot)
-
-        cur_pos = pos_cursor.index_select(0, slot)
-        # Prepend `decoder_start_token_id` in graph when starting a sequence without it.
-        needs_start = (
-            active
-            & (cur_pos == 0)
-            & (t_ids[0:1] != cfg.decoder_start_token_id)
+        _run_prefill_step(
+            text_decoder=text_decoder,
+            decoder_start_token=decoder_start_token,
+            decoder_start_token_id=cfg.decoder_start_token_id,
+            max_length=cfg.max_length,
+            max_ctx=max_ctx,
+            prefill_chunk=prefill_chunk,
+            prefill_seq_len=prefill_seq_len,
+            vocab=vocab,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+            row_slot_ids=row_slot_ids,
+            row_generations=row_generations,
+            live_rows=live_rows,
+            token_ids=token_ids,
+            query_lengths=query_lengths,
+            audio_feature_slots=audio_feature_slots,
+            req_status=req_state.status,
+            req_generation=req_state.generation,
+            req_consumed_tokens=req_state.consumed_tokens,
+            request_pending_token=request_pending_token,
+            pos_cursor=pos_cursor,
+            active_audio_slot=active_audio_slot,
+            has_audio_slot=has_audio_slot,
+            cross_kv_k=cross_kv_k,
+            cross_kv_v=cross_kv_v,
+            cross_enc_lengths=cross_enc_lengths,
+            cross_audio_valid=cross_audio_valid,
+            self_kv_k=self_kv_k,
+            self_kv_v=self_kv_v,
+            eos_only_logits=eos_only_logits,
+            logits_buf=logits_buf,
         )
-        unspliced = torch.cat([t_ids, t_ids[-1:]], dim=0)
-        prepended = torch.cat([decoder_start_token, t_ids], dim=0)
-        seq_tokens = torch.where(needs_start, prepended, unspliced)
-        eff_len = torch.where(needs_start, n_tok + 1, n_tok)
-
-        raw_logits = text_decoder.prefill(
-            seq_tokens,
-            self_kv_k,
-            self_kv_v,
-            slot_ck,
-            slot_cv,
-            slot_enc_len,
-            pos_cursor,
-            eff_len,
-            slot=slot,
-            active=active,
-        )
-        at_limit = (cur_pos + eff_len) >= cfg.max_length
-        logits_buf[0:1].copy_(
-            torch.where(at_limit.unsqueeze(1), eos_only_logits[0:1], raw_logits)
-        )
-
-        pos_step = torch.where(active, eff_len, torch.zeros_like(eff_len))
-        consumed_step = torch.where(active, n_tok, torch.zeros_like(n_tok))
-        pos_cursor.index_copy_(0, slot, (cur_pos + pos_step).clamp(max=max_ctx))
-        prev_pending = request_pending_token.index_select(0, slot)
-        request_pending_token.index_copy_(
-            0,
-            slot,
-            torch.where(active, torch.full_like(prev_pending, -1), prev_pending),
-        )
-        prev_consumed = req_state.consumed_tokens.index_select(0, slot)
-        req_state.consumed_tokens.index_copy_(0, slot, prev_consumed + consumed_step)
         samplers[1]()
 
     def _make_decode_forward(b: int):
@@ -670,15 +896,19 @@ def prepare(
 
             match_bs = (slot_arange.unsqueeze(1) == slots.unsqueeze(0)) & active.unsqueeze(0)
             slot_active = match_bs.any(dim=1)
-            slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
 
             cur_pos = pos_cursor.index_select(0, slots)
             at_limit = cur_pos >= cfg.max_length
-            run_mask = active & (~at_limit)
-            kv_slot_active = (match_bs & run_mask.unsqueeze(0)).any(dim=1)
+            slot_bound = has_audio_slot.index_select(0, slots)
+            a_slots = active_audio_slot.index_select(0, slots).clamp(0, feature_slots - 1)
+            batch_audio_valid = cross_audio_valid.index_select(0, a_slots)
+            force_eos = at_limit | (~slot_bound) | (~batch_audio_valid)
+            run_mask = active & (~force_eos)
+            kv_match_bs = match_bs & run_mask.unsqueeze(0)
+            kv_slot_active = kv_match_bs.any(dim=1)
+            kv_slot_row_idx = kv_match_bs.to(torch.int64).argmax(dim=1)
 
             tok = request_pending_token.index_select(0, slots).clamp(0, vocab - 1).long()
-            a_slots = active_audio_slot.index_select(0, slots).clamp(0, feature_slots - 1)
             batch_ck = cross_kv_k.index_select(0, a_slots)
             batch_cv = cross_kv_v.index_select(0, a_slots)
             batch_enc_len = cross_enc_lengths.index_select(0, a_slots)
@@ -694,10 +924,10 @@ def prepare(
                 cur_pos,
                 slots=slots,
                 slot_active=kv_slot_active,
-                slot_row_idx=slot_row_idx,
+                slot_row_idx=kv_slot_row_idx,
                 active=run_mask,
             )
-            logits_b.copy_(torch.where(at_limit.unsqueeze(1), eos_b, raw_logits))
+            logits_b.copy_(torch.where(force_eos.unsqueeze(1), eos_b, raw_logits))
 
             pos_cursor.copy_(
                 torch.where(slot_active, (pos_cursor + 1).clamp(max=max_ctx), pos_cursor)
@@ -850,7 +1080,9 @@ def prepare(
     req_state.error_code.zero_()
     pos_cursor.zero_()
     active_audio_slot.zero_()
+    has_audio_slot.zero_()
     cross_enc_lengths.zero_()
+    cross_audio_valid.zero_()
     cross_kv_k.zero_()
     cross_kv_v.zero_()
     self_kv_k.zero_()
@@ -877,7 +1109,7 @@ def prepare(
         "max_sequence_tokens": max_ctx,
         "prefill_chunk_size": prefill_chunk,
         "pages": pages,
-        "state_rows": record_slots,
+        "state_rows": max_active,
         "snapshots": 0,
         "page_tokens": PAGE_TOKENS,
         "frontend": frontend,
@@ -917,10 +1149,12 @@ def prepare(
                     cross_kv_k,
                     cross_kv_v,
                     cross_enc_lengths,
+                    cross_audio_valid,
                     audio_tensor,
                     logits_buf,
                     pos_cursor,
                     active_audio_slot,
+                    has_audio_slot,
                     token_ids,
                     audio_feature_slots,
                     *sampling_workspace.values(),
@@ -946,11 +1180,13 @@ def prepare(
             cross_kv_k,
             cross_kv_v,
             cross_enc_lengths,
+            cross_audio_valid,
             audio_live_rows,
             decoder_start_token,
             eos_only_logits,
             pos_cursor,
             active_audio_slot,
+            has_audio_slot,
             logits_buf,
             forwards,
             compiled,

@@ -15,6 +15,8 @@ import jinja2
 import pytest
 import torch
 from google.protobuf import json_format
+from ignition.components.capacity import request_capacity
+from ignition.planning import Gpu, plan
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.frontend import PromptEncoder
@@ -29,11 +31,15 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.bootstrap import (
     DECODE_INPUTS,
     PREFILL_INPUTS,
     PreparationConfig,
+    _commit_audio_encode_state,
+    _run_prefill_step,
     build_audio_input_capacity,
     build_frontend_contract,
     build_frontend_settings,
     build_model_contract,
     build_server_names,
+    expected_input_buffer_shapes,
+    expected_state_row_capacity,
     runtime_assets,
 )
 from hyperflare_audio_recipes.recipes.cohere_transcribe_2.config import (
@@ -42,6 +48,8 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.config import (
     CohereTranscribe2Config,
 )
 from hyperflare_audio_recipes.recipes.cohere_transcribe_2.model import (
+    CohereAudioEncoder,
+    CohereTextDecoder,
     _expected_weight_shapes,
     expected_core_weight_keys,
     is_ignored_checkpoint_key,
@@ -55,6 +63,7 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.recipe import (
     COHERE_MAX_MEL_FRAMES,
     COHERE_MAX_SAMPLES,
     COHERE_MIN_SAMPLES,
+    COHERE_MIN_SIGNAL_SAMPLES,
     COHERE_N_FFT,
     COHERE_NUM_MEL_BINS,
     COHERE_PROMPT_TEMPLATE,
@@ -72,6 +81,8 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.recipe import (
     MAX_GENERATION_TOKENS,
     PAGE_TOKENS,
     PREFILL_CHUNK_TOKENS,
+    RECIPE_2B,
+    RECIPE_NANO,
     CohereTranscribe2Parameters,
     decode_batch_capacities,
     max_generated_tokens_for_duration,
@@ -99,12 +110,15 @@ _EXPECTED_LANGUAGES = (
 )
 
 
-def _cached_snapshot(hub_name: str) -> Path | None:
-    root = Path.home() / ".cache/huggingface/hub" / hub_name / "snapshots"
-    if not root.is_dir():
-        return None
-    snapshots = sorted(path for path in root.iterdir() if path.is_dir())
-    return snapshots[0] if snapshots else None
+def _cached_snapshot(hub_name: str, revision: str) -> Path | None:
+    hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hub_cache:
+        base = Path(hub_cache)
+    else:
+        hf_home = os.environ.get("HF_HOME")
+        base = Path(hf_home) / "hub" if hf_home else Path.home() / ".cache/huggingface/hub"
+    candidate = base / hub_name / "snapshots" / revision
+    return candidate if candidate.is_dir() else None
 
 
 def _write_synthetic_checkpoint_meta(
@@ -393,7 +407,8 @@ def test_registry_aliases_revisions_and_rank_costs():
     costs_2b = recipe_2b.ranks[1]
     costs_nano = recipe_nano.ranks[1]
     assert costs_2b.state_row_bytes > costs_nano.state_row_bytes
-    assert costs_2b.page_bytes > costs_nano.page_bytes
+    assert costs_2b.graph_bytes > costs_nano.graph_bytes
+    assert costs_2b.page_bytes == costs_nano.page_bytes == 1024
 
 
 def test_config_defaults_and_synthetic_checkpoint_parsing(tmp_path: Path):
@@ -457,11 +472,92 @@ def test_config_negative_controls(tmp_path: Path):
             "invalid_sampling_rate",
             {"processor_overrides": {"feature_extractor": {"sampling_rate": 24_000}}},
         ),
+        (
+            "even_subsampling_kernel",
+            {"encoder_overrides": {"subsampling_conv_kernel_size": 2}},
+        ),
+        (
+            "unsupported_subsampling_factor",
+            {"encoder_overrides": {"subsampling_factor": 4}},
+        ),
+        (
+            "unsupported_encoder_act",
+            {"encoder_overrides": {"hidden_act": "gelu"}},
+        ),
+        (
+            "unsupported_subsampling_act",
+            {"encoder_overrides": {"subsampling_act": "relu"}},
+        ),
+        (
+            "unsupported_decoder_act",
+            {"decoder_overrides": {"hidden_act": "gelu"}},
+        ),
+        (
+            "unsupported_num_mel_bins",
+            {"encoder_overrides": {"num_mel_bins": 80}},
+        ),
     ]
     for label, kwargs in cases:
         snap = _write_synthetic_checkpoint_meta(tmp_path / label, base, **kwargs)
         with pytest.raises(ValueError):
             CohereTranscribe2Config.from_checkpoint(snap)
+
+    for bad_name, bad_val in (("nan", float("nan")), ("inf", float("inf"))):
+        for field_name in ("rms_norm_eps", "feed_forward_residual_scale"):
+            snap = _write_synthetic_checkpoint_meta(
+                tmp_path / f"enc_{field_name}_{bad_name}",
+                base,
+                encoder_overrides={field_name: bad_val},
+            )
+            with pytest.raises(ValueError):
+                CohereTranscribe2Config.from_checkpoint(snap)
+        snap = _write_synthetic_checkpoint_meta(
+            tmp_path / f"enc_rope_{bad_name}",
+            base,
+            encoder_overrides={"rope_parameters": {"rope_type": "default", "rope_theta": bad_val}},
+        )
+        with pytest.raises(ValueError):
+            CohereTranscribe2Config.from_checkpoint(snap)
+        snap = _write_synthetic_checkpoint_meta(
+            tmp_path / f"dec_eps_{bad_name}",
+            base,
+            decoder_overrides={"rms_norm_eps": bad_val},
+        )
+        with pytest.raises(ValueError):
+            CohereTranscribe2Config.from_checkpoint(snap)
+        snap = _write_synthetic_checkpoint_meta(
+            tmp_path / f"dec_rope_{bad_name}",
+            base,
+            decoder_overrides={"rope_parameters": {"rope_type": "default", "rope_theta": bad_val}},
+        )
+        with pytest.raises(ValueError):
+            CohereTranscribe2Config.from_checkpoint(snap)
+
+        for kw in (
+            {"rms_norm_eps": bad_val},
+            {"rope_theta": bad_val},
+            {"feed_forward_residual_scale": bad_val},
+        ):
+            with pytest.raises(ValueError):
+                CohereEncoderConfig(
+                    hidden_size=128,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    intermediate_size=256,
+                    **kw,
+                )
+        for kw in ({"rms_norm_eps": bad_val}, {"rope_theta": bad_val}):
+            with pytest.raises(ValueError):
+                CohereDecoderConfig(
+                    hidden_size=128,
+                    num_hidden_layers=1,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=32,
+                    intermediate_size=256,
+                    encoder_hidden_size=128,
+                    **kw,
+                )
 
     missing_dir = _write_synthetic_checkpoint_meta(tmp_path / "missing_key", base)
     raw = json.loads((missing_dir / "config.json").read_text())
@@ -471,20 +567,41 @@ def test_config_negative_controls(tmp_path: Path):
         CohereTranscribe2Config.from_checkpoint(missing_dir)
 
 
+def test_cached_snapshot_selects_pinned_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    hub_name = "models--CohereLabs--cohere-transcribe-2.0-nano"
+    snapshots_root = tmp_path / hub_name / "snapshots"
+    earlier = snapshots_root / "0000_earlier"
+    pinned = snapshots_root / _PINNED_REV_NANO
+    earlier.mkdir(parents=True)
+    pinned.mkdir(parents=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    assert _cached_snapshot(hub_name, _PINNED_REV_NANO) == pinned
+
+    other_cache = tmp_path / "unpinned_only"
+    (other_cache / hub_name / "snapshots" / "0000_earlier").mkdir(parents=True)
+    monkeypatch.setenv("HF_HUB_CACHE", str(other_cache))
+    assert _cached_snapshot(hub_name, _PINNED_REV_NANO) is None
+
+
 @pytest.mark.parametrize(
-    ("hub_name", "expected_fn"),
+    ("hub_name", "revision", "expected_fn"),
     [
-        ("models--CohereLabs--cohere-transcribe-2.0", CohereTranscribe2Config.default_2b),
+        (
+            "models--CohereLabs--cohere-transcribe-2.0",
+            _PINNED_REV_2B,
+            CohereTranscribe2Config.default_2b,
+        ),
         (
             "models--CohereLabs--cohere-transcribe-2.0-nano",
+            _PINNED_REV_NANO,
             CohereTranscribe2Config.default_nano,
         ),
     ],
 )
-def test_config_matches_cached_snapshots(hub_name: str, expected_fn):
-    snap = _cached_snapshot(hub_name)
+def test_config_matches_cached_snapshots(hub_name: str, revision: str, expected_fn):
+    snap = _cached_snapshot(hub_name, revision)
     if snap is None:
-        pytest.skip(f"{hub_name} snapshot not cached locally")
+        pytest.skip(f"{hub_name} revision {revision} snapshot not cached locally")
     assert CohereTranscribe2Config.from_checkpoint(snap) == expected_fn()
 
 
@@ -534,9 +651,9 @@ def test_prompt_template_rendering_and_unsupported_prompt_probe():
 
 
 def test_prompt_token_ids_match_cached_samples():
-    snap = _cached_snapshot("models--CohereLabs--cohere-transcribe-2.0")
+    snap = _cached_snapshot("models--CohereLabs--cohere-transcribe-2.0", _PINNED_REV_2B)
     if snap is None:
-        pytest.skip("cohere-transcribe-2.0 snapshot not cached locally")
+        pytest.skip("cohere-transcribe-2.0 pinned snapshot not cached locally")
     tokenizer_path = snap / "tokenizer.json"
     samples_path = snap / "tests" / "samples.json"
     if not tokenizer_path.is_file() or not samples_path.is_file():
@@ -626,8 +743,14 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
     for bad_limit in (0, 17):
         with pytest.raises(ValueError):
             CohereTranscribe2Parameters(max_concurrency_limit=bad_limit)
-    with pytest.raises(ValueError):
-        CohereTranscribe2Parameters(prefill_chunk=0)
+    for valid_chunk in (64, 512):
+        assert CohereTranscribe2Parameters(prefill_chunk=valid_chunk).prefill_chunk == valid_chunk
+        assert PreparationConfig(prefill_chunk=valid_chunk).prefill_chunk == valid_chunk
+    for bad_chunk in (0, 32, 96, 576, True):
+        with pytest.raises(ValueError):
+            CohereTranscribe2Parameters(prefill_chunk=bad_chunk)
+        with pytest.raises(ValueError):
+            PreparationConfig(prefill_chunk=bad_chunk)
 
     default_prep = PreparationConfig()
     assert default_prep.max_active == 8
@@ -639,8 +762,6 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
             PreparationConfig(max_active=bad_active)
     with pytest.raises(ValueError):
         PreparationConfig(feature_slots=0)
-    with pytest.raises(ValueError):
-        PreparationConfig(prefill_chunk=0)
     with pytest.raises(ValueError):
         PreparationConfig(max_context=100)
     with pytest.raises(ValueError):
@@ -1171,3 +1292,416 @@ def test_batched_multi_slot_prefill_and_decode_parity_and_isolation(tmp_path: Pa
     )
     assert torch.equal(self_k[:, 0], slot0_k_before)
     assert torch.equal(self_v[:, 0], slot0_v_before)
+
+
+def test_input_buffer_geometry_covers_all_concurrency_settings():
+    cfg_nano = CohereTranscribe2Config.default_nano()
+    pages_per_seq = MAX_CONTEXT_TOKENS // PAGE_TOKENS
+    dtypes = {
+        "row_slot_ids": torch.int32,
+        "row_generations": torch.int64,
+        "live_rows": torch.int32,
+        "query_lengths": torch.int32,
+        "sample_enabled": torch.int32,
+        "token_ids": torch.int32,
+        "audio_feature_slots": torch.int32,
+        "page_tables": torch.int32,
+        "audio_tensor": torch.float32,
+        "audio_length": torch.int32,
+        "audio_feature_slot": torch.int32,
+        "audio_slot": torch.int32,
+        "audio_generation": torch.int64,
+    }
+    for max_active in range(1, MAX_CONCURRENCY_LIMIT + 1):
+        rec_slots = request_capacity(max_active)
+        state_row_capacity = expected_state_row_capacity(max_active)
+        assert state_row_capacity == max_active + 1
+        assert state_row_capacity - (max_active + 1) == 0
+        shapes = expected_input_buffer_shapes(max_active)
+        buffers = {
+            name: torch.zeros(shape, dtype=dtypes[name])
+            for name, shape in shapes.items()
+        }
+        buffers["state_pool"] = torch.zeros((state_row_capacity, 512), dtype=torch.uint8)
+        buffers["request_pending_token"] = torch.zeros((rec_slots,), dtype=torch.int32)
+        kv_pages = torch.zeros((max_active * pages_per_seq, 1024), dtype=torch.uint8)
+        signatures = _make_signatures(max_active)
+        contract_dict = build_model_contract(
+            cfg_nano,
+            signatures=signatures,
+            buffers=buffers,
+            kv_pages=kv_pages,
+        )
+        msg = json_format.ParseDict(
+            contract_dict, p.ModelContract(), ignore_unknown_fields=False
+        )
+        for graph in msg.graphs:
+            for binding in graph.inputs:
+                assert binding.buffer in buffers, f"missing buffer {binding.buffer!r} for max_active={max_active}"
+                tensor = buffers[binding.buffer]
+                elements = tensor.numel()
+                width = tensor.shape[-1] if tensor.ndim >= 2 else 1
+                if binding.indexing in (p.SUBMISSION_ROW, p.REQUEST_ROW, p.ACTIVE_ROW):
+                    assert elements >= rec_slots * width, (
+                        f"max_active={max_active} graph={graph.graph} buffer={binding.buffer} "
+                        f"elements={elements} < {rec_slots} * {width}"
+                    )
+                if binding.source == p.PAGE_TABLE:
+                    assert width >= pages_per_seq, (
+                        f"max_active={max_active} graph={graph.graph} buffer={binding.buffer} "
+                        f"width={width} < {pages_per_seq}"
+                    )
+
+
+def test_decode_duplicate_slots_without_explicit_slot_maps(tmp_path: Path):
+    cfg = _tiny_config()
+    ckpt_dir = _save_synthetic_safetensors(tmp_path / "dup_decode", cfg)
+    max_ctx = 64
+    _, decoder, _ = load_cohere_transcribe_2_from_safetensors(
+        ckpt_dir,
+        cfg,
+        device="cpu",
+        max_ctx=max_ctx,
+        prefill_seq_len=16,
+        dtype=torch.float32,
+    )
+    gen = torch.Generator().manual_seed(41)
+    cross_k = torch.randn(
+        (2, cfg.decoder.num_hidden_layers, cfg.decoder.num_attention_heads, COHERE_MAX_ENCODER_FRAMES, cfg.decoder.head_dim),
+        generator=gen,
+        dtype=torch.float32,
+    )
+    cross_v = torch.randn_like(cross_k)
+    enc_len = torch.tensor([8, 8], dtype=torch.int64)
+    tok = torch.tensor([5, 9], dtype=torch.int64)
+    pos = torch.tensor([3, 3], dtype=torch.int64)
+    slots = torch.tensor([0, 0], dtype=torch.int64)
+    active = torch.tensor([True, False], dtype=torch.bool)
+
+    rec_slots = 4
+    slot_arange = torch.arange(rec_slots, dtype=torch.int64)
+    match_bs = (slot_arange.unsqueeze(1) == slots.unsqueeze(0)) & active.unsqueeze(0)
+    explicit_slot_active = match_bs.any(dim=1)
+    explicit_slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
+
+    base_k = torch.zeros(
+        (cfg.decoder.num_hidden_layers, rec_slots, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
+        dtype=torch.float32,
+    )
+    base_v = torch.zeros_like(base_k)
+    ref_k, ref_v = base_k.clone(), base_v.clone()
+    out_k, out_v = base_k.clone(), base_v.clone()
+
+    ref_logits = decoder.decode(
+        tok,
+        ref_k,
+        ref_v,
+        cross_k,
+        cross_v,
+        enc_len,
+        pos,
+        slots=slots,
+        slot_active=explicit_slot_active,
+        slot_row_idx=explicit_slot_row_idx,
+        active=active,
+    )
+    out_logits = decoder.decode(
+        tok,
+        out_k,
+        out_v,
+        cross_k,
+        cross_v,
+        enc_len,
+        pos,
+        slots=slots,
+        active=active,
+    )
+    assert torch.equal(out_logits, ref_logits)
+    assert torch.equal(out_k[:, :, :, :max_ctx, :], ref_k[:, :, :, :max_ctx, :])
+    assert torch.equal(out_v[:, :, :, :max_ctx, :], ref_v[:, :, :, :max_ctx, :])
+    assert out_k[:, 0, :, 3, :].abs().max().item() > 0.0
+    assert out_k[:, 1:, :, :max_ctx, :].abs().max().item() == 0.0
+
+
+def test_meta_model_folded_bf16_device_bytes_and_planner():
+    gpu = Gpu(
+        index=0,
+        name="synthetic",
+        uuid="GPU-0",
+        total_bytes=32 * 1024**3,
+        free_bytes=32 * 1024**3,
+        capability=(12, 0),
+    )
+    cases = (
+        (CohereTranscribe2Config.default_2b(), RECIPE_2B, 1_648, 4_251_808_768, 8),
+        (CohereTranscribe2Config.default_nano(), RECIPE_NANO, 832, 885_000_192, 4),
+    )
+    for cfg, recipe, expected_params, expected_bytes, dec_layers in cases:
+        with torch.device("meta"):
+            encoder = CohereAudioEncoder(cfg)
+            decoder = CohereTextDecoder(
+                cfg,
+                max_ctx=MAX_CONTEXT_TOKENS,
+                prefill_seq_len=PREFILL_CHUNK_TOKENS,
+            )
+        params = list(encoder.parameters()) + list(decoder.parameters())
+        assert len(params) == expected_params
+        total_bf16_bytes = sum(param.numel() * 2 for param in params)
+        assert total_bf16_bytes == expected_bytes
+        assert recipe.checkpoints[0].device_bytes == expected_bytes
+
+        expected_self_kv = 2 * dec_layers * 4 * (MAX_CONTEXT_TOKENS + 1) * 128 * 2
+        expected_cross_kv = (
+            DEFAULT_FEATURE_SLOTS * 2 * dec_layers * 8 * COHERE_MAX_ENCODER_FRAMES * 128 * 2
+        )
+        costs = recipe.ranks[1]
+        assert costs.state_row_bytes >= expected_self_kv
+        assert costs.graph_bytes >= expected_cross_kv
+        assert costs.page_bytes == 1024
+
+        for max_conc in (1, 8, 16):
+            planned = plan(
+                recipe,
+                recipe.checkpoints[0],
+                (gpu,),
+                parameters=CohereTranscribe2Parameters(max_concurrency=max_conc),
+            )
+            assert planned.weights_bytes == expected_bytes
+            assert planned.graph_bytes >= expected_cross_kv
+
+
+def test_commit_audio_encode_state_isolation():
+    record_slots = 4
+    feature_slots = 3
+    layers, heads, frames, head_dim = 1, 2, 4, 4
+
+    def _make_state():
+        return (
+            torch.full((feature_slots, layers, heads, frames, head_dim), -7.0, dtype=torch.float32),
+            torch.full((feature_slots, layers, heads, frames, head_dim), -9.0, dtype=torch.float32),
+            torch.full((feature_slots,), 13, dtype=torch.int64),
+            torch.tensor([True, False, True], dtype=torch.bool),
+        )
+
+    ck = torch.full((1, layers, heads, frames, head_dim), 3.0, dtype=torch.float32)
+    cv = torch.full((1, layers, heads, frames, head_dim), 5.0, dtype=torch.float32)
+    enc_frames = torch.tensor([2], dtype=torch.int64)
+
+    invalid_cases = [
+        {"audio_slot": torch.tensor([record_slots], dtype=torch.int32)},
+        {"audio_slot": torch.tensor([-1], dtype=torch.int32)},
+        {"audio_generation": torch.tensor([99], dtype=torch.int64)},
+        {"req_status": torch.tensor([0, 0, 0, 0], dtype=torch.int32)},
+        {"req_status": torch.tensor([2, 2, 2, 2], dtype=torch.int32)},
+        {"audio_feature_slot": torch.tensor([-1], dtype=torch.int32)},
+        {"audio_feature_slot": torch.tensor([feature_slots], dtype=torch.int32)},
+        {"audio_live_rows": torch.tensor([0], dtype=torch.int32)},
+    ]
+    for overrides in invalid_cases:
+        cross_k, cross_v, cross_len, cross_valid = _make_state()
+        orig = (cross_k.clone(), cross_v.clone(), cross_len.clone(), cross_valid.clone())
+        kwargs = {
+            "ck": ck,
+            "cv": cv,
+            "valid_enc_frames": enc_frames,
+            "audio_length": torch.tensor([16_000], dtype=torch.int32),
+            "audio_slot": torch.tensor([1], dtype=torch.int32),
+            "audio_generation": torch.tensor([7], dtype=torch.int64),
+            "audio_feature_slot": torch.tensor([1], dtype=torch.int32),
+            "audio_live_rows": torch.tensor([1], dtype=torch.int32),
+            "req_status": torch.tensor([0, 1, 0, 0], dtype=torch.int32),
+            "req_generation": torch.tensor([0, 7, 0, 0], dtype=torch.int64),
+            "cross_kv_k": cross_k,
+            "cross_kv_v": cross_v,
+            "cross_enc_lengths": cross_len,
+            "cross_audio_valid": cross_valid,
+            "record_slots": record_slots,
+            "feature_slots": feature_slots,
+        }
+        kwargs.update(overrides)
+        _commit_audio_encode_state(**kwargs)
+        assert torch.equal(cross_k, orig[0]), overrides
+        assert torch.equal(cross_v, orig[1]), overrides
+        assert torch.equal(cross_len, orig[2]), overrides
+        assert torch.equal(cross_valid, orig[3]), overrides
+
+    for length, expected_flag in ((319, False), (320, True)):
+        cross_k, cross_v, cross_len, cross_valid = _make_state()
+        orig = (cross_k.clone(), cross_v.clone(), cross_len.clone(), cross_valid.clone())
+        _commit_audio_encode_state(
+            ck=ck,
+            cv=cv,
+            valid_enc_frames=enc_frames,
+            audio_length=torch.tensor([length], dtype=torch.int32),
+            audio_slot=torch.tensor([1], dtype=torch.int32),
+            audio_generation=torch.tensor([7], dtype=torch.int64),
+            audio_feature_slot=torch.tensor([1], dtype=torch.int32),
+            audio_live_rows=torch.tensor([1], dtype=torch.int32),
+            req_status=torch.tensor([0, 1, 0, 0], dtype=torch.int32),
+            req_generation=torch.tensor([0, 7, 0, 0], dtype=torch.int64),
+            cross_kv_k=cross_k,
+            cross_kv_v=cross_v,
+            cross_enc_lengths=cross_len,
+            cross_audio_valid=cross_valid,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+        )
+        assert torch.equal(cross_k[1], ck[0])
+        assert torch.equal(cross_v[1], cv[0])
+        assert int(cross_len[1].item()) == 2
+        assert bool(cross_valid[1].item()) is expected_flag
+        for untouched in (0, 2):
+            assert torch.equal(cross_k[untouched], orig[0][untouched])
+            assert torch.equal(cross_v[untouched], orig[1][untouched])
+            assert int(cross_len[untouched].item()) == int(orig[2][untouched].item())
+            assert bool(cross_valid[untouched].item()) is bool(orig[3][untouched].item())
+
+
+def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path: Path):
+    cfg = _tiny_config()
+    ckpt_dir = _save_synthetic_safetensors(tmp_path / "prefill_guards", cfg)
+    max_ctx = 64
+    prefill_chunk = 16
+    record_slots = 4
+    feature_slots = 4
+    encoder, decoder, _ = load_cohere_transcribe_2_from_safetensors(
+        ckpt_dir,
+        cfg,
+        device="cpu",
+        max_ctx=max_ctx,
+        prefill_seq_len=prefill_chunk,
+        dtype=torch.float32,
+    )
+    gen = torch.Generator().manual_seed(53)
+    wave = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen, dtype=torch.float32) * 0.1
+    mem, enc_len = encoder(wave, torch.tensor([1_600], dtype=torch.int32))
+    ck, cv = decoder.project_cross_kv(mem)
+    eos_only_logits = torch.full((record_slots, cfg.vocab_size), -float("inf"), dtype=torch.float32)
+    eos_only_logits[:, cfg.eos_token_id] = 0.0
+    decoder_start_token = torch.tensor([cfg.decoder_start_token_id], dtype=torch.int64)
+
+    def _new_state():
+        cross_k = torch.zeros(
+            (feature_slots, cfg.decoder.num_hidden_layers, cfg.decoder.num_attention_heads, COHERE_MAX_ENCODER_FRAMES, cfg.decoder.head_dim),
+            dtype=torch.float32,
+        )
+        cross_v = torch.zeros_like(cross_k)
+        cross_k[0] = ck[0] * 10.0
+        cross_v[0] = cv[0] * 10.0
+        cross_k[1] = ck[0]
+        cross_v[1] = cv[0]
+        return {
+            "req_status": torch.tensor([0, 1, 0, 0], dtype=torch.int32),
+            "req_generation": torch.tensor([0, 3, 0, 0], dtype=torch.int64),
+            "req_consumed_tokens": torch.zeros(record_slots, dtype=torch.int64),
+            "request_pending_token": torch.full((record_slots,), 11, dtype=torch.int64),
+            "pos_cursor": torch.zeros(record_slots, dtype=torch.int64),
+            "active_audio_slot": torch.zeros(record_slots, dtype=torch.int64),
+            "has_audio_slot": torch.zeros(record_slots, dtype=torch.bool),
+            "cross_kv_k": cross_k,
+            "cross_kv_v": cross_v,
+            "cross_enc_lengths": torch.tensor([enc_len.item(), enc_len.item(), 0, 0], dtype=torch.int64),
+            "cross_audio_valid": torch.tensor([True, True, False, False], dtype=torch.bool),
+            "self_kv_k": torch.zeros(
+                (cfg.decoder.num_hidden_layers, record_slots, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
+                dtype=torch.float32,
+            ),
+            "self_kv_v": torch.zeros(
+                (cfg.decoder.num_hidden_layers, record_slots, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
+                dtype=torch.float32,
+            ),
+            "logits_buf": torch.zeros((record_slots, cfg.vocab_size), dtype=torch.float32),
+        }
+
+    def _invoke(state, *, tok_list, n_tok, feat_slot):
+        t = torch.zeros(prefill_chunk, dtype=torch.int32)
+        t[: len(tok_list)] = torch.tensor(tok_list, dtype=torch.int32)
+        _run_prefill_step(
+            text_decoder=decoder,
+            decoder_start_token=decoder_start_token,
+            decoder_start_token_id=cfg.decoder_start_token_id,
+            max_length=cfg.max_length,
+            max_ctx=max_ctx,
+            prefill_chunk=prefill_chunk,
+            prefill_seq_len=prefill_chunk,
+            vocab=cfg.vocab_size,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+            row_slot_ids=torch.tensor([1, 0, 0, 0], dtype=torch.int32),
+            row_generations=torch.tensor([3, 0, 0, 0], dtype=torch.int64),
+            live_rows=torch.tensor([1], dtype=torch.int32),
+            token_ids=t,
+            query_lengths=torch.tensor([n_tok, 1, 1, 1], dtype=torch.int32),
+            audio_feature_slots=torch.tensor([feat_slot, 0, 0, 0], dtype=torch.int32),
+            eos_only_logits=eos_only_logits,
+            **state,
+        )
+
+    # 1. Invalid initial feature slots fail closed with zero state mutation and no slot-0 leak.
+    for bad_feat in (-1, feature_slots):
+        s1 = _new_state()
+        snap = {k: v.clone() for k, v in s1.items()}
+        _invoke(s1, tok_list=[7, 4, 5], n_tok=3, feat_slot=bad_feat)
+        assert torch.equal(s1["logits_buf"][0:1], eos_only_logits[0:1])
+        for key in ("pos_cursor", "req_consumed_tokens", "active_audio_slot", "has_audio_slot", "request_pending_token", "self_kv_k", "self_kv_v"):
+            assert torch.equal(s1[key], snap[key]), (bad_feat, key)
+
+        s2 = _new_state()
+        s2["cross_kv_k"][0].fill_(999.0)
+        s2["cross_kv_v"][0].fill_(-999.0)
+        _invoke(s2, tok_list=[7, 4, 5], n_tok=3, feat_slot=bad_feat)
+        assert torch.equal(s2["logits_buf"][0:1], eos_only_logits[0:1])
+
+    # 2. Short clip (cross_audio_valid == False) forces EOS logits.
+    s_short = _new_state()
+    s_short["cross_audio_valid"][1] = False
+    _invoke(s_short, tok_list=[7, 4, 5], n_tok=3, feat_slot=1)
+    assert torch.equal(s_short["logits_buf"][0:1], eos_only_logits[0:1])
+
+    # 3. Prompt overflow (cur_pos == 0, missing start token, n_tok == prefill_chunk) fails closed.
+    s_ovf = _new_state()
+    snap_ovf = {k: v.clone() for k, v in s_ovf.items()}
+    _invoke(s_ovf, tok_list=list(range(2, 2 + prefill_chunk)), n_tok=prefill_chunk, feat_slot=1)
+    assert torch.equal(s_ovf["logits_buf"][0:1], eos_only_logits[0:1])
+    for key in ("pos_cursor", "req_consumed_tokens", "active_audio_slot", "has_audio_slot", "request_pending_token", "self_kv_k", "self_kv_v"):
+        assert torch.equal(s_ovf[key], snap_ovf[key]), key
+
+    # 4. Multi-chunk prefill parity with chunk 2 passing audio_feature_slots=[-1].
+    prompt = [7, 4, 5, 10, 12, 13, 14, 15]
+    s_single = _new_state()
+    _invoke(s_single, tok_list=prompt, n_tok=len(prompt), feat_slot=1)
+
+    s_split = _new_state()
+    _invoke(s_split, tok_list=prompt[:5], n_tok=5, feat_slot=1)
+    assert bool(s_split["has_audio_slot"][1].item()) is True
+    assert int(s_split["pos_cursor"][1].item()) == 6
+    _invoke(s_split, tok_list=prompt[5:], n_tok=3, feat_slot=-1)
+    assert int(s_split["pos_cursor"][1].item()) == 9
+    assert int(s_split["req_consumed_tokens"][1].item()) == len(prompt)
+    assert torch.allclose(s_split["logits_buf"][0:1], s_single["logits_buf"][0:1], atol=1e-5)
+
+
+def test_extract_mel_short_audio_signal_threshold(tmp_path: Path):
+    cfg = _tiny_config()
+    ckpt_dir = _save_synthetic_safetensors(tmp_path / "short_mel", cfg)
+    encoder, _, _ = load_cohere_transcribe_2_from_safetensors(
+        ckpt_dir,
+        cfg,
+        device="cpu",
+        max_ctx=64,
+        prefill_seq_len=16,
+        dtype=torch.float32,
+    )
+    assert COHERE_MIN_SIGNAL_SAMPLES == 320
+    assert mel_frame_count(319) == 1
+    assert mel_frame_count(320) == 2
+
+    gen = torch.Generator().manual_seed(61)
+    wave = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen, dtype=torch.float32) * 0.2
+    for length in (16, 159, 160, 319):
+        mel_norm, _ = encoder.extract_mel(wave, torch.tensor([length], dtype=torch.int32))
+        assert mel_norm.abs().max().item() == 0.0, length
+
+    mel_norm_320, mel_len_320 = encoder.extract_mel(wave, torch.tensor([320], dtype=torch.int32))
+    assert int(mel_len_320.item()) == 2
+    assert mel_norm_320.abs().max().item() > 0.0

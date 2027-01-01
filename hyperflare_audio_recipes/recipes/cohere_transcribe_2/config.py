@@ -59,7 +59,10 @@ def _require_float(mapping: dict[str, Any], key: str, label: str) -> float:
     value = _require_key(mapping, key, label)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label}.{key} must be a number, got {value!r}")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{label}.{key} must be finite, got {value!r}")
+    return result
 
 
 def _optional_float(mapping: dict[str, Any], key: str, default: float, label: str) -> float:
@@ -68,7 +71,10 @@ def _optional_float(mapping: dict[str, Any], key: str, default: float, label: st
     value = mapping[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label}.{key} must be a number, got {value!r}")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{label}.{key} must be finite, got {value!r}")
+    return result
 
 
 def _optional_bool(mapping: dict[str, Any], key: str, default: bool, label: str) -> bool:
@@ -143,24 +149,47 @@ class CohereEncoderConfig:
             raise ValueError(
                 f"encoder.conv_kernel_size must be a positive odd integer, got {self.conv_kernel_size}"
             )
-        if self.subsampling_factor <= 0 or (
-            self.subsampling_factor & (self.subsampling_factor - 1)
-        ) != 0:
+        if self.subsampling_conv_kernel_size < 1 or self.subsampling_conv_kernel_size % 2 != 1:
             raise ValueError(
-                f"encoder.subsampling_factor must be a positive power of 2, got {self.subsampling_factor}"
+                "encoder.subsampling_conv_kernel_size must be a positive odd integer, got "
+                f"{self.subsampling_conv_kernel_size}"
+            )
+        if self.subsampling_factor != COHERE_SUBSAMPLING_FACTOR:
+            raise ValueError(
+                f"encoder.subsampling_factor must be {COHERE_SUBSAMPLING_FACTOR}, "
+                f"got {self.subsampling_factor}"
             )
         if self.subsampling_conv_stride != 2:
             raise ValueError(
                 f"encoder.subsampling_conv_stride must be 2, got {self.subsampling_conv_stride}"
             )
-        if self.num_mel_bins % self.subsampling_factor != 0:
+        if self.hidden_act != "silu":
             raise ValueError(
-                "encoder.num_mel_bins must be divisible by encoder.subsampling_factor"
+                f"unsupported encoder.hidden_act {self.hidden_act!r}; expected 'silu'"
+            )
+        if self.subsampling_act != "silu":
+            raise ValueError(
+                f"unsupported encoder.subsampling_act {self.subsampling_act!r}; expected 'silu'"
+            )
+        if self.num_mel_bins != COHERE_NUM_MEL_BINS:
+            raise ValueError(
+                f"encoder.num_mel_bins must be {COHERE_NUM_MEL_BINS}, got {self.num_mel_bins}"
+            )
+        if not math.isfinite(self.rms_norm_eps):
+            raise ValueError(
+                f"encoder.rms_norm_eps must be finite, got {self.rms_norm_eps!r}"
             )
         if self.rms_norm_eps <= 0:
             raise ValueError(f"encoder.rms_norm_eps must be positive, got {self.rms_norm_eps}")
+        if not math.isfinite(self.rope_theta):
+            raise ValueError(f"encoder.rope_theta must be finite, got {self.rope_theta!r}")
         if self.rope_theta <= 0:
             raise ValueError(f"encoder.rope_theta must be positive, got {self.rope_theta}")
+        if not math.isfinite(self.feed_forward_residual_scale):
+            raise ValueError(
+                "encoder.feed_forward_residual_scale must be finite, got "
+                f"{self.feed_forward_residual_scale!r}"
+            )
 
     @property
     def head_dim(self) -> int:
@@ -257,8 +286,18 @@ class CohereDecoderConfig:
             )
         if self.head_dim % 2 != 0:
             raise ValueError(f"decoder.head_dim must be even, got {self.head_dim}")
+        if self.hidden_act != "silu":
+            raise ValueError(
+                f"unsupported decoder.hidden_act {self.hidden_act!r}; expected 'silu'"
+            )
+        if not math.isfinite(self.rms_norm_eps):
+            raise ValueError(
+                f"decoder.rms_norm_eps must be finite, got {self.rms_norm_eps!r}"
+            )
         if self.rms_norm_eps <= 0:
             raise ValueError(f"decoder.rms_norm_eps must be positive, got {self.rms_norm_eps}")
+        if not math.isfinite(self.rope_theta):
+            raise ValueError(f"decoder.rope_theta must be finite, got {self.rope_theta!r}")
         if self.rope_theta <= 0:
             raise ValueError(f"decoder.rope_theta must be positive, got {self.rope_theta}")
 

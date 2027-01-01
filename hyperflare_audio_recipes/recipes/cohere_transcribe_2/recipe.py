@@ -33,6 +33,8 @@ COHERE_MAX_SAMPLES = COHERE_SAMPLE_RATE * COHERE_MAX_DURATION_S
 COHERE_N_FFT = 512
 COHERE_WIN_LENGTH = 400
 COHERE_HOP_LENGTH = 160
+COHERE_MIN_SIGNAL_MEL_FRAMES = 2
+COHERE_MIN_SIGNAL_SAMPLES = COHERE_MIN_SIGNAL_MEL_FRAMES * COHERE_HOP_LENGTH
 COHERE_NUM_MEL_BINS = 128
 COHERE_PREEMPHASIS = 0.97
 COHERE_SUBSAMPLING_FACTOR = 8
@@ -48,6 +50,7 @@ MAX_GENERATION_TOKENS = 512
 # decoder_start_token_id, and up to 512 generated tokens.
 MAX_CONTEXT_TOKENS = 576
 PREFILL_CHUNK_TOKENS = 64
+MAX_PREFILL_CHUNK_TOKENS = MAX_CONTEXT_TOKENS - PAGE_TOKENS
 DEFAULT_MAX_CONCURRENCY = 8
 MAX_CONCURRENCY_LIMIT = 16
 DEFAULT_FEATURE_SLOTS = 16
@@ -94,9 +97,11 @@ COHERE_PROMPT_TEMPLATE = (
 )
 
 _STORED_BYTES_2B = 4_294_823_566
-_DEVICE_BYTES_2B = 4_252_054_912
+# Post-BatchNorm-folding BF16 bytes across all 1,648 resident 2B parameters.
+_DEVICE_BYTES_2B = 4_251_808_768
 _STORED_BYTES_NANO = 912_147_414
-_DEVICE_BYTES_NANO = 885_074_112
+# Post-BatchNorm-folding BF16 bytes across all 832 resident Nano parameters.
+_DEVICE_BYTES_NANO = 885_000_192
 
 
 def mel_frame_count(num_samples: int) -> int:
@@ -181,9 +186,14 @@ class CohereTranscribe2Parameters(RecipeParameters):
                 "Cohere Transcribe 2 requires max_concurrency in "
                 f"[1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
             )
-        if type(self.prefill_chunk) is not int or not (0 < self.prefill_chunk <= MAX_CONTEXT_TOKENS):
+        if (
+            type(self.prefill_chunk) is not int
+            or not (PAGE_TOKENS <= self.prefill_chunk <= MAX_PREFILL_CHUNK_TOKENS)
+            or self.prefill_chunk % PAGE_TOKENS != 0
+        ):
             raise ValueError(
-                f"prefill_chunk must be in (0, {MAX_CONTEXT_TOKENS}], got {self.prefill_chunk!r}"
+                f"prefill_chunk must be a multiple of {PAGE_TOKENS} in "
+                f"[{PAGE_TOKENS}, {MAX_PREFILL_CHUNK_TOKENS}], got {self.prefill_chunk!r}"
             )
 
 
@@ -255,6 +265,12 @@ def _make_recipe(
     device_bytes: int,
     decoder_layers: int,
 ) -> Recipe:
+    # Per-slot fixed BF16 self-attention K/V cache (with sacrificial position) plus request state.
+    self_kv_slot_bytes = 2 * decoder_layers * 4 * (MAX_CONTEXT_TOKENS + 1) * 128 * 2
+    # Fixed DEFAULT_FEATURE_SLOTS BF16 cross-attention K/V cache across encoder frames.
+    cross_kv_fixed_bytes = (
+        DEFAULT_FEATURE_SLOTS * 2 * decoder_layers * 8 * COHERE_MAX_ENCODER_FRAMES * 128 * 2
+    )
     return Recipe(
         name=name,
         served_model_name=served_model_name,
@@ -278,12 +294,11 @@ def _make_recipe(
         ranks=MappingProxyType(
             {
                 1: RankCosts(
-                    # BF16 cross-attention K/V budget across encoder frames plus 64 KiB request state.
-                    state_row_bytes=(
-                        2 * decoder_layers * 8 * COHERE_MAX_ENCODER_FRAMES * 128 * 2 + 64 * 1024
-                    ),
-                    # decoder_layers * 2 (self K, V) * 4 KV heads * 128 head_dim * PAGE_TOKENS * 2 B (BF16).
-                    page_bytes=decoder_layers * 2 * 4 * 128 * PAGE_TOKENS * 2,
+                    state_row_bytes=self_kv_slot_bytes + 128 * 1024,
+                    # Exact nominal kv_pages allocation stride in bootstrap.py.
+                    page_bytes=1024,
+                    # Fixed cross-KV cache plus CUDA graph capture pool and static audio buffers.
+                    graph_bytes=cross_kv_fixed_bytes + 256 * 1024 * 1024,
                 )
             }
         ),

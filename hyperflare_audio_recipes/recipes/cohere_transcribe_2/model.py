@@ -916,6 +916,16 @@ class CohereTextDecoder(nn.Module):
         ck_b = cross_k_slot.unsqueeze(0) if cross_k_slot.ndim == 4 else cross_k_slot
         cv_b = cross_v_slot.unsqueeze(0) if cross_v_slot.ndim == 4 else cross_v_slot
         rec_slots = self_kv_k.shape[1]
+        if bsz > 1 and (slot_active is None or slot_row_idx is None):
+            slot_ids_all = torch.arange(rec_slots, device=tok.device, dtype=torch.int64)
+            row_act = (
+                torch.ones((bsz,), device=tok.device, dtype=torch.bool)
+                if act_b is None
+                else act_b
+            )
+            match_bs = (slot_ids_all.unsqueeze(1) == s_ids.unsqueeze(0)) & row_act.unsqueeze(0)
+            slot_active = match_bs.any(dim=1)
+            slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
 
         for i, layer in enumerate(self.layers):
             q_sa, k_sa, v_sa = layer.self_attention.project_qkv(layer.self_norm(x), rope_cos, rope_sin)
@@ -933,13 +943,10 @@ class CohereTextDecoder(nn.Module):
                     k_commit, v_commit = k_batch, v_batch
                 self_kv_k[i].index_copy_(0, s_ids, k_commit)
                 self_kv_v[i].index_copy_(0, s_ids, v_commit)
-            elif slot_active is not None and slot_row_idx is not None:
+            else:
                 m4 = slot_active.view(rec_slots, 1, 1, 1)
                 self_kv_k[i].copy_(torch.where(m4, k_batch.index_select(0, slot_row_idx), self_kv_k[i]))
                 self_kv_v[i].copy_(torch.where(m4, v_batch.index_select(0, slot_row_idx), self_kv_v[i]))
-            else:
-                self_kv_k[i].index_copy_(0, s_ids, k_batch)
-                self_kv_v[i].index_copy_(0, s_ids, v_batch)
             k_all = _repeat_kv(k_batch[:, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
             v_all = _repeat_kv(v_batch[:, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
             sa_out = F.scaled_dot_product_attention(q_sa, k_all, v_all, attn_mask=attn_mask)
