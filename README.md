@@ -21,8 +21,8 @@ Audio and speech model recipes and preparation components for
 | Alias | Served model name | Upstream repository | Task | Qualification status |
 | --- | --- | --- | --- | --- |
 | `qwen3-tts-0.6b-base` | Qwen3-TTS-12Hz-0.6B-Base | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | Text-to-speech | Recipe declaration present; GPU export and serving qualification tracked in [docs/TODO.txt](docs/TODO.txt) |
-| `cohere-transcribe-2-2b` | Cohere Transcribe 2 | `CohereLabs/cohere-transcribe-2.0` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
-| `cohere-transcribe-2-nano` | Cohere Transcribe 2 Nano | `CohereLabs/cohere-transcribe-2.0-nano` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
+| `cohere-transcribe-2-2b` | Cohere Transcribe 2 | `CohereLabs/cohere-transcribe-2.0` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU multi-stream (max_concurrency=8) export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
+| `cohere-transcribe-2-nano` | Cohere Transcribe 2 Nano | `CohereLabs/cohere-transcribe-2.0-nano` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU multi-stream (max_concurrency=8) export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
 
 ## Usage
 
@@ -33,6 +33,7 @@ uv sync --extra test
 .venv/bin/ignition-audio export cohere-transcribe-2-2b --gpus 0
 # Or the smaller variant:
 .venv/bin/ignition-audio export cohere-transcribe-2-nano --gpus 0
+# Pass --max-concurrency N (1..=16, default 8) to override concurrent stream capacity.
 ```
 
 Serve the exported core with the native `flare` binary from
@@ -66,12 +67,13 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
 
 - Audio input is WAV only, single clip per request, `16` to `560,000` samples
   at 16 kHz mono (up to `35` seconds).
-- Single-GPU cores (`max_concurrency == 1`) with `page_tokens == 64` and
-  `context == 576` tokens (9 pages holding `5` host prompt tokens, `1` in-graph
-  prepended decoder start token, and a duration-scaled default generation cap
-  of `ceil(duration_s * 14) + 16` — at most `506` generated tokens for a 35 s
-  clip, keeping total sequence length within the checkpoint's `512`-token
-  `max_length`).
+- Single-GPU multi-stream cores (`max_concurrency` default `8`, configurable
+  `1..=16` via `--max-concurrency`, `feature_slots >= 16`) with
+  `page_tokens == 64` and `context == 576` tokens (9 pages per stream holding
+  `5` host prompt tokens, `1` in-graph prepended decoder start token, and a
+  duration-scaled default generation cap of `ceil(duration_s * 14) + 16` — at
+  most `506` generated tokens for a 35 s clip, keeping total sequence length
+  within the checkpoint's `512`-token `max_length`).
 - Response formats: `json`, `text`, and `verbose_json`, plus SSE streaming for
   `json`. `srt`, `vtt`, and `diarized_json` are unsupported.
 - Unsupported features rejected with HTTP 400: `timestamp_granularities` (word

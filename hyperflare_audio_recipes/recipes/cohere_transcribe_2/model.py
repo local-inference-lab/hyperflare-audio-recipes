@@ -48,7 +48,7 @@ if (_SUBSAMPLING_LEN_2 - 1) // 2 + 1 != COHERE_MAX_ENCODER_FRAMES:
 
 def is_ignored_checkpoint_key(key: str) -> bool:
     """Return True for auxiliary alignment head and featurizer checkpoint tensors."""
-    return key.startswith("aux_ctc.") or key.startswith("preprocessor.featurizer.")
+    return key.startswith(("aux_ctc.", "preprocessor.featurizer."))
 
 
 def _expected_weight_shapes(cfg: CohereTranscribe2Config) -> dict[str, tuple[int, ...]]:
@@ -654,10 +654,10 @@ class CohereDecoderSelfAttention(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        seq_len = hidden_states.shape[1]
-        q = self.q_norm(self.q_proj(hidden_states).view(1, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
-        k = self.k_norm(self.k_proj(hidden_states).view(1, seq_len, self.num_kv_heads, self.head_dim)).transpose(1, 2)
-        v = self.v_proj(hidden_states).view(1, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        bsz, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+        q = self.q_norm(self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
+        k = self.k_norm(self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)).transpose(1, 2)
+        v = self.v_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         q, k = _apply_rope(q, k, rope_cos, rope_sin)
         return q, k, v
 
@@ -679,8 +679,8 @@ class CohereDecoderCrossAttention(nn.Module):
         self.k_norm = CohereRMSNorm(self.head_dim, dec.rms_norm_eps)
 
     def project_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        seq_len = hidden_states.shape[1]
-        return self.q_norm(self.q_proj(hidden_states).view(1, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
+        bsz, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+        return self.q_norm(self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)).transpose(1, 2)
 
     def project_kv(self, enc_mem: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         src_len = enc_mem.shape[1]
@@ -763,10 +763,11 @@ class CohereTextDecoder(nn.Module):
                 self.register_buffer(name, None, persistent=False)
 
     def _cross_mask(self, valid_enc_frames: torch.Tensor) -> torch.Tensor:
-        valid_len = valid_enc_frames[0:1].long().clamp(0, COHERE_MAX_ENCODER_FRAMES)
-        return (
-            (self.enc_arange < valid_len) | ((valid_len == 0) & (self.enc_arange == 0))
-        ).view(1, 1, 1, COHERE_MAX_ENCODER_FRAMES)
+        valid_len = valid_enc_frames.reshape(-1, 1).long().clamp(0, COHERE_MAX_ENCODER_FRAMES)
+        enc_idx = self.enc_arange.unsqueeze(0)
+        return ((enc_idx < valid_len) | ((valid_len == 0) & (enc_idx == 0))).view(
+            valid_len.shape[0], 1, 1, COHERE_MAX_ENCODER_FRAMES
+        )
 
     def project_logits(self, hidden_2d: torch.Tensor) -> torch.Tensor:
         """Project `[B, H_dec]` states through tied `embed_tokens.weight` to FP32 logits."""
@@ -795,13 +796,20 @@ class CohereTextDecoder(nn.Module):
         pos_cursor: torch.Tensor,
         query_len: torch.Tensor,
         *,
+        slot: torch.Tensor | None = None,
         active: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run static `[prefill_seq_len]` causal prefill against pre-projected cross-KV slots."""
         seq_len = self.prefill_seq_len
         dec = self.cfg.decoder
+        s_idx = (
+            torch.zeros((1,), device=seq_tokens.device, dtype=torch.int64)
+            if slot is None
+            else slot.view(1).long()
+        )
+        base_pos = pos_cursor.index_select(0, s_idx).long()
         q_idx = self.prefill_seq_arange
-        pos = pos_cursor[0:1].long() + q_idx
+        pos = base_pos + q_idx
         q_len = query_len[0:1].long()
         valid_q = q_idx < q_len
         write_valid = valid_q if active is None else (valid_q & active.reshape(1).bool())
@@ -819,7 +827,7 @@ class CohereTextDecoder(nn.Module):
 
         kv_idx = self.kv_arange.unsqueeze(0)
         q_abs = pos.unsqueeze(1)
-        max_valid_pos = (pos_cursor[0:1].long() + q_len - 1).clamp(0, self.max_ctx - 1)
+        max_valid_pos = (base_pos + q_len - 1).clamp(0, self.max_ctx - 1)
         attn_mask = (kv_idx <= q_abs) & (kv_idx <= max_valid_pos.unsqueeze(1))
         fallback_row = kv_idx == 0
         attn_mask = torch.where(valid_q.unsqueeze(1), attn_mask, fallback_row).view(
@@ -829,10 +837,23 @@ class CohereTextDecoder(nn.Module):
 
         for i, layer in enumerate(self.layers):
             q_sa, k_sa, v_sa = layer.self_attention.project_qkv(layer.self_norm(x), rope_cos, rope_sin)
-            self_kv_k[i, 0].index_copy_(1, write_pos, k_sa[0])
-            self_kv_v[i, 0].index_copy_(1, write_pos, v_sa[0])
-            k_all = _repeat_kv(self_kv_k[i, :, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
-            v_all = _repeat_kv(self_kv_v[i, :, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
+            k_orig = self_kv_k[i].index_select(0, s_idx)[0]
+            v_orig = self_kv_v[i].index_select(0, s_idx)[0]
+            k_slot = k_orig.clone()
+            v_slot = v_orig.clone()
+            k_slot.index_copy_(1, write_pos, k_sa[0])
+            v_slot.index_copy_(1, write_pos, v_sa[0])
+            if active is not None:
+                act_mask = active.view(1, 1, 1).bool()
+                k_commit = torch.where(act_mask, k_slot, k_orig)
+                v_commit = torch.where(act_mask, v_slot, v_orig)
+            else:
+                k_commit = k_slot
+                v_commit = v_slot
+            self_kv_k[i].index_copy_(0, s_idx, k_commit.unsqueeze(0))
+            self_kv_v[i].index_copy_(0, s_idx, v_commit.unsqueeze(0))
+            k_all = _repeat_kv(k_slot[:, : self.max_ctx, :].unsqueeze(0), layer.self_attention.num_kv_groups)
+            v_all = _repeat_kv(v_slot[:, : self.max_ctx, :].unsqueeze(0), layer.self_attention.num_kv_groups)
             sa_out = F.scaled_dot_product_attention(q_sa, k_all, v_all, attn_mask=attn_mask)
             sa_out = sa_out.transpose(1, 2).reshape(1, seq_len, dec.hidden_size)
             x = x + layer.self_attention.o_proj(sa_out)
@@ -865,39 +886,74 @@ class CohereTextDecoder(nn.Module):
         pos_cursor: torch.Tensor,
         *,
         active: torch.Tensor | None = None,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run a single-token autoregressive decode step at `pos_cursor`."""
+        """Run a batched single-token autoregressive decode step at per-row ``pos_cursor``."""
         dec = self.cfg.decoder
-        pos = pos_cursor[0:1].long().clamp(0, self.max_ctx - 1)
-        write_pos = (
-            pos
-            if active is None
-            else torch.where(active.reshape(1).bool(), pos, torch.full_like(pos, self.max_ctx))
+        bsz = token_id.numel()
+        tok = token_id.view(bsz)
+        s_ids = (
+            torch.zeros((bsz,), device=tok.device, dtype=torch.int64)
+            if slots is None
+            else slots.view(bsz).long()
         )
-        x = self.embed_tokens(token_id).view(1, 1, dec.hidden_size)
-        rope_cos = self.rope_cos.index_select(0, pos).to(x.dtype).view(1, 1, 1, dec.head_dim)
-        rope_sin = self.rope_sin.index_select(0, pos).to(x.dtype).view(1, 1, 1, dec.head_dim)
-        attn_mask = (self.kv_arange <= pos).view(1, 1, 1, self.max_ctx)
+        pos_b = pos_cursor.view(bsz).long().clamp(0, self.max_ctx - 1)
+        act_b = None if active is None else active.view(bsz).bool()
+        write_pos = (
+            pos_b
+            if act_b is None
+            else torch.where(act_b, pos_b, torch.full_like(pos_b, self.max_ctx))
+        )
+        x = self.embed_tokens(tok).view(bsz, 1, dec.hidden_size)
+        rope_cos = self.rope_cos.index_select(0, pos_b).to(x.dtype).view(bsz, 1, 1, dec.head_dim)
+        rope_sin = self.rope_sin.index_select(0, pos_b).to(x.dtype).view(bsz, 1, 1, dec.head_dim)
+        attn_mask = (self.kv_arange.unsqueeze(0) <= pos_b.unsqueeze(1)).view(
+            bsz, 1, 1, self.max_ctx
+        )
         cross_mask = self._cross_mask(valid_enc_frames)
+        ck_b = cross_k_slot.unsqueeze(0) if cross_k_slot.ndim == 4 else cross_k_slot
+        cv_b = cross_v_slot.unsqueeze(0) if cross_v_slot.ndim == 4 else cross_v_slot
+        rec_slots = self_kv_k.shape[1]
 
         for i, layer in enumerate(self.layers):
             q_sa, k_sa, v_sa = layer.self_attention.project_qkv(layer.self_norm(x), rope_cos, rope_sin)
-            self_kv_k[i, 0].index_copy_(1, write_pos, k_sa[0])
-            self_kv_v[i, 0].index_copy_(1, write_pos, v_sa[0])
-            k_all = _repeat_kv(self_kv_k[i, :, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
-            v_all = _repeat_kv(self_kv_v[i, :, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
+            k_orig = self_kv_k[i].index_select(0, s_ids)
+            v_orig = self_kv_v[i].index_select(0, s_ids)
+            wp_idx = write_pos.view(bsz, 1, 1, 1).expand(bsz, k_orig.shape[1], 1, k_orig.shape[3])
+            k_batch = k_orig.scatter(2, wp_idx, k_sa)
+            v_batch = v_orig.scatter(2, wp_idx, v_sa)
+            if bsz == 1:
+                if act_b is not None:
+                    m1 = act_b.view(1, 1, 1, 1)
+                    k_commit = torch.where(m1, k_batch, k_orig)
+                    v_commit = torch.where(m1, v_batch, v_orig)
+                else:
+                    k_commit, v_commit = k_batch, v_batch
+                self_kv_k[i].index_copy_(0, s_ids, k_commit)
+                self_kv_v[i].index_copy_(0, s_ids, v_commit)
+            elif slot_active is not None and slot_row_idx is not None:
+                m4 = slot_active.view(rec_slots, 1, 1, 1)
+                self_kv_k[i].copy_(torch.where(m4, k_batch.index_select(0, slot_row_idx), self_kv_k[i]))
+                self_kv_v[i].copy_(torch.where(m4, v_batch.index_select(0, slot_row_idx), self_kv_v[i]))
+            else:
+                self_kv_k[i].index_copy_(0, s_ids, k_batch)
+                self_kv_v[i].index_copy_(0, s_ids, v_batch)
+            k_all = _repeat_kv(k_batch[:, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
+            v_all = _repeat_kv(v_batch[:, :, : self.max_ctx, :], layer.self_attention.num_kv_groups)
             sa_out = F.scaled_dot_product_attention(q_sa, k_all, v_all, attn_mask=attn_mask)
-            sa_out = sa_out.transpose(1, 2).reshape(1, 1, dec.hidden_size)
+            sa_out = sa_out.transpose(1, 2).reshape(bsz, 1, dec.hidden_size)
             x = x + layer.self_attention.o_proj(sa_out)
 
             q_ca = layer.cross_attention.project_q(layer.cross_norm(x))
             ca_out = F.scaled_dot_product_attention(
                 q_ca,
-                cross_k_slot[i : i + 1],
-                cross_v_slot[i : i + 1],
+                ck_b[:, i],
+                cv_b[:, i],
                 attn_mask=cross_mask,
             )
-            ca_out = ca_out.transpose(1, 2).reshape(1, 1, dec.hidden_size)
+            ca_out = ca_out.transpose(1, 2).reshape(bsz, 1, dec.hidden_size)
             x = x + layer.cross_attention.o_proj(ca_out)
 
             x = x + layer.ffn(layer.ffn_norm(x))

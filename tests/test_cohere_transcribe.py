@@ -62,14 +62,18 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.recipe import (
     COHERE_SUBSAMPLING_FACTOR,
     COHERE_WIN_LENGTH,
     DECODER_START_TOKEN_ID,
+    DEFAULT_FEATURE_SLOTS,
+    DEFAULT_MAX_CONCURRENCY,
     DEFAULT_MAX_TOKENS_OFFSET,
     DEFAULT_MAX_TOKENS_PER_SECOND,
     EOS_TOKEN_ID,
+    MAX_CONCURRENCY_LIMIT,
     MAX_CONTEXT_TOKENS,
     MAX_GENERATION_TOKENS,
     PAGE_TOKENS,
     PREFILL_CHUNK_TOKENS,
     CohereTranscribe2Parameters,
+    decode_batch_capacities,
     max_generated_tokens_for_duration,
     mel_frame_count,
     subsampled_frame_count,
@@ -302,28 +306,10 @@ def _save_synthetic_safetensors(
     return target
 
 
-def _make_signatures() -> dict[str, GraphSignature]:
+def _make_signatures(max_active: int = DEFAULT_MAX_CONCURRENCY) -> dict[str, GraphSignature]:
     init_inputs = ("row_slot_ids", "row_generations", "live_rows")
     prefill_name = f"prefill_{PREFILL_CHUNK_TOKENS}"
-    return {
-        "init": GraphSignature(
-            kind="init", batch_capacity=1, token_capacity=1, inputs=init_inputs
-        ),
-        "restore": GraphSignature(
-            kind="restore", batch_capacity=1, token_capacity=1, inputs=init_inputs
-        ),
-        "snapshot": GraphSignature(
-            kind="snapshot",
-            batch_capacity=1,
-            token_capacity=1,
-            inputs=("row_slot_ids", "row_generations", "live_rows"),
-        ),
-        "resume": GraphSignature(
-            kind="resume",
-            batch_capacity=1,
-            token_capacity=1,
-            inputs=("row_slot_ids", "row_generations", "live_rows"),
-        ),
+    signatures: dict[str, GraphSignature] = {
         "audio_encode": GraphSignature(
             kind="audio_encode",
             batch_capacity=1,
@@ -336,13 +322,24 @@ def _make_signatures() -> dict[str, GraphSignature]:
             token_capacity=PREFILL_CHUNK_TOKENS,
             inputs=PREFILL_INPUTS,
         ),
-        "decode_1": GraphSignature(
-            kind="decode",
-            batch_capacity=1,
-            token_capacity=1,
-            inputs=DECODE_INPUTS,
-        ),
     }
+    for b in decode_batch_capacities(max_active):
+        signatures[f"init_{b}"] = GraphSignature(
+            kind="init", batch_capacity=b, token_capacity=1, inputs=init_inputs
+        )
+        signatures[f"restore_{b}"] = GraphSignature(
+            kind="restore", batch_capacity=b, token_capacity=1, inputs=init_inputs
+        )
+        signatures[f"snapshot_{b}"] = GraphSignature(
+            kind="snapshot", batch_capacity=b, token_capacity=1, inputs=init_inputs
+        )
+        signatures[f"resume_{b}"] = GraphSignature(
+            kind="resume", batch_capacity=b, token_capacity=1, inputs=init_inputs
+        )
+        signatures[f"decode_{b}"] = GraphSignature(
+            kind="decode", batch_capacity=b, token_capacity=1, inputs=DECODE_INPUTS
+        )
+    return signatures
 
 
 def test_offline_import_isolation():
@@ -583,13 +580,15 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
     assert transcription["default_max_tokens_offset"] == DEFAULT_MAX_TOKENS_OFFSET == 16
 
     audio_cap = build_audio_input_capacity()
+    assert DEFAULT_FEATURE_SLOTS == 16
     assert audio_cap == {
-        "feature_slots": 1,
+        "feature_slots": DEFAULT_FEATURE_SLOTS,
         "sample_rate": 16_000,
         "channels": 1,
         "max_samples": 560_000,
         "supports_ref_text": False,
     }
+    assert build_audio_input_capacity(feature_slots=4)["feature_slots"] == 4
 
     model_id_2b, aliases_2b = build_server_names(CohereTranscribe2Config.default_2b())
     assert model_id_2b == "CohereLabs/cohere-transcribe-2.0"
@@ -616,22 +615,44 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
     assert fe_settings["eos_token_ids"] == [EOS_TOKEN_ID]
     assert 1 <= len(set(fe_settings["eos_token_ids"])) <= 8
 
-    with pytest.raises(ValueError):
-        CohereTranscribe2Parameters(max_concurrency=2)
-    with pytest.raises(ValueError):
-        CohereTranscribe2Parameters(max_concurrency_limit=2)
+    default_params = CohereTranscribe2Parameters()
+    assert default_params.max_concurrency == 8
+    assert default_params.max_concurrency_limit == 16 == MAX_CONCURRENCY_LIMIT
+    for valid_concurrency in (1, 4, 16):
+        assert CohereTranscribe2Parameters(max_concurrency=valid_concurrency).max_concurrency == valid_concurrency
+    for bad_concurrency in (0, 17, True):
+        with pytest.raises(ValueError):
+            CohereTranscribe2Parameters(max_concurrency=bad_concurrency)
+    for bad_limit in (0, 17):
+        with pytest.raises(ValueError):
+            CohereTranscribe2Parameters(max_concurrency_limit=bad_limit)
     with pytest.raises(ValueError):
         CohereTranscribe2Parameters(prefill_chunk=0)
+
+    default_prep = PreparationConfig()
+    assert default_prep.max_active == 8
+    assert default_prep.feature_slots == 16
+    assert PreparationConfig(max_active=1).max_active == 1
+    assert PreparationConfig(max_active=16).max_active == 16
+    for bad_active in (0, 17, True):
+        with pytest.raises(ValueError):
+            PreparationConfig(max_active=bad_active)
+    with pytest.raises(ValueError):
+        PreparationConfig(feature_slots=0)
     with pytest.raises(ValueError):
         PreparationConfig(prefill_chunk=0)
     with pytest.raises(ValueError):
         PreparationConfig(max_context=100)
     with pytest.raises(ValueError):
         PreparationConfig(prefill_chunk=MAX_CONTEXT_TOKENS + 1)
-    with pytest.raises(ValueError):
-        PreparationConfig(max_active=2)
-    with pytest.raises(ValueError):
-        PreparationConfig(feature_slots=0)
+
+    assert decode_batch_capacities(1) == (1,)
+    assert decode_batch_capacities(3) == (1, 2, 3)
+    assert decode_batch_capacities(8) == (1, 2, 4, 6, 8)
+    assert decode_batch_capacities(16) == (1, 2, 4, 6, 8, 16)
+    for bad_cap in (0, 17, True):
+        with pytest.raises(ValueError):
+            decode_batch_capacities(bad_cap)
 
     signatures = _make_signatures()
     for cfg in (
@@ -656,7 +677,7 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
         assert msg.audio_input.sample_rate == 16_000
         assert msg.audio_input.channels == 1
         assert msg.audio_input.max_samples == 560_000
-        assert msg.audio_input.feature_slots == 1
+        assert msg.audio_input.feature_slots == 16
         assert msg.audio_input.supports_ref_text is False
         assert msg.frontend.position_dimensions == 0
         assert len(msg.frontend.rejected_tokens) == 0
@@ -676,11 +697,63 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
         assert list(msg.frontend.transcription.languages) == list(COHERE_LANGUAGES)
         assert msg.frontend.transcription.default_max_tokens_per_second == 14
         assert msg.frontend.transcription.default_max_tokens_offset == 16
-        assert len(msg.graphs) == 7
+        expected_batches = decode_batch_capacities(DEFAULT_MAX_CONCURRENCY)
+        assert len(msg.graphs) == 5 * len(expected_batches) + 2
         kinds = {graph.kind for graph in msg.graphs}
-        assert p.AUDIO_ENCODE in kinds
-        assert p.PREFILL in kinds
-        assert p.DECODE in kinds
+        assert {
+            p.INIT,
+            p.RESTORE,
+            p.SNAPSHOT,
+            p.RESUME,
+            p.AUDIO_ENCODE,
+            p.PREFILL,
+            p.DECODE,
+        }.issubset(kinds)
+        prefill_graphs = [g for g in msg.graphs if g.kind == p.PREFILL]
+        assert len(prefill_graphs) == 1
+        assert prefill_graphs[0].graph == f"prefill_{PREFILL_CHUNK_TOKENS}"
+        assert signatures[prefill_graphs[0].graph].batch_capacity == 1
+        decode_graphs = [g for g in msg.graphs if g.kind == p.DECODE]
+        assert {g.graph for g in decode_graphs} == {
+            f"decode_{b}" for b in expected_batches
+        }
+        assert {signatures[g.graph].batch_capacity for g in decode_graphs} == set(
+            expected_batches
+        )
+        for b in expected_batches:
+            batch_kinds = {
+                g.kind for g in msg.graphs if signatures[g.graph].batch_capacity == b
+            }
+            assert {p.INIT, p.RESTORE, p.SNAPSHOT, p.RESUME, p.DECODE}.issubset(
+                batch_kinds
+            )
+
+    # Verify alternate concurrency settings emit all five lifecycle/decode graphs per batch.
+    cfg_nano = CohereTranscribe2Config.default_nano()
+    for max_active, expected_graphs in ((1, 7), (8, 27), (16, 32)):
+        pages = MAX_CONTEXT_TOKENS // PAGE_TOKENS
+        alt_signatures = _make_signatures(max_active)
+        contract_dict = build_model_contract(
+            cfg_nano,
+            signatures=alt_signatures,
+            buffers={
+                "state_pool": torch.zeros((2, 512), dtype=torch.uint8),
+                "request_pending_token": torch.zeros((1,), dtype=torch.int32),
+            },
+            kv_pages=torch.zeros((pages, 1024), dtype=torch.uint8),
+        )
+        msg = json_format.ParseDict(
+            contract_dict, p.ModelContract(), ignore_unknown_fields=False
+        )
+        batches = decode_batch_capacities(max_active)
+        assert len(msg.graphs) == expected_graphs == 5 * len(batches) + 2
+        for b in batches:
+            batch_kinds = {
+                g.kind for g in msg.graphs if alt_signatures[g.graph].batch_capacity == b
+            }
+            assert {p.INIT, p.RESTORE, p.SNAPSHOT, p.RESUME, p.DECODE}.issubset(
+                batch_kinds
+            )
 
 
 def test_audio_geometry_and_output_token_bounds():
@@ -886,3 +959,215 @@ def test_synthetic_loader_negative_controls_and_forward_smoke(tmp_path: Path):
     )
     assert torch.equal(self_k[:, :, :, :max_ctx, :], live_k_before)
     assert torch.equal(self_v[:, :, :, :max_ctx, :], live_v_before)
+
+
+def test_batched_multi_slot_prefill_and_decode_parity_and_isolation(tmp_path: Path):
+    cfg = _tiny_config()
+    ckpt_dir = _save_synthetic_safetensors(tmp_path / "multi_slot", cfg)
+    max_ctx = 64
+    prefill_seq_len = 10
+
+    encoder, decoder, _ = load_cohere_transcribe_2_from_safetensors(
+        ckpt_dir,
+        cfg,
+        device="cpu",
+        max_ctx=max_ctx,
+        prefill_seq_len=prefill_seq_len,
+        dtype=torch.float32,
+    )
+
+    gen = torch.Generator().manual_seed(23)
+    valid_samples_a = 1_600
+    valid_samples_b = 4_800
+    wave_a = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen, dtype=torch.float32) * 0.1
+    wave_b = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen, dtype=torch.float32) * 0.1
+    mem_a, enc_len_a = encoder(wave_a, torch.tensor([valid_samples_a], dtype=torch.int32))
+    mem_b, enc_len_b = encoder(wave_b, torch.tensor([valid_samples_b], dtype=torch.int32))
+    assert int(enc_len_a.item()) == 2
+    assert int(enc_len_b.item()) == 4
+    assert int(enc_len_a.item()) != int(enc_len_b.item())
+    ck_a, cv_a = decoder.project_cross_kv(mem_a)
+    ck_b, cv_b = decoder.project_cross_kv(mem_b)
+
+    prompt_a = torch.tensor([1, 7, 4, 5, 11, 0, 0, 0, 0, 0], dtype=torch.int64)
+    prompt_len_a = 5
+    steps_a = (13, 17, 19)
+
+    prompt_b = torch.tensor([1, 8, 6, 9, 10, 12, 14, 15, 0, 0], dtype=torch.int64)
+    prompt_len_b = 8
+    steps_b = (21, 23, 25)
+
+    def _run_single_slot_ref(
+        prompt: torch.Tensor,
+        prompt_len: int,
+        decode_tokens: tuple[int, ...],
+        ck: torch.Tensor,
+        cv: torch.Tensor,
+        enc_len: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        ref_k = torch.zeros(
+            (
+                cfg.decoder.num_hidden_layers,
+                1,
+                cfg.decoder.num_key_value_heads,
+                max_ctx + 1,
+                cfg.decoder.head_dim,
+            ),
+            dtype=torch.float32,
+        )
+        ref_v = torch.zeros_like(ref_k)
+        ref_pos = torch.zeros((1,), dtype=torch.int64)
+        p_logits = decoder.prefill(
+            prompt,
+            ref_k,
+            ref_v,
+            ck[0],
+            cv[0],
+            enc_len,
+            ref_pos,
+            torch.tensor([prompt_len], dtype=torch.int64),
+            active=torch.tensor([True]),
+        )
+        ref_pos[0] = prompt_len
+        d_logits: list[torch.Tensor] = []
+        for tok in decode_tokens:
+            logits = decoder.decode(
+                torch.tensor([tok], dtype=torch.int64),
+                ref_k,
+                ref_v,
+                ck[0],
+                cv[0],
+                enc_len,
+                ref_pos,
+                active=torch.tensor([True]),
+            )
+            d_logits.append(logits)
+            ref_pos[0] += 1
+        return p_logits, d_logits
+
+    ref_prefill_a, ref_decode_a = _run_single_slot_ref(
+        prompt_a, prompt_len_a, steps_a, ck_a, cv_a, enc_len_a
+    )
+    ref_prefill_b, ref_decode_b = _run_single_slot_ref(
+        prompt_b, prompt_len_b, steps_b, ck_b, cv_b, enc_len_b
+    )
+
+    record_slots = 4
+    slot_arange = torch.arange(record_slots, dtype=torch.int64)
+    self_k = torch.zeros(
+        (
+            cfg.decoder.num_hidden_layers,
+            record_slots,
+            cfg.decoder.num_key_value_heads,
+            max_ctx + 1,
+            cfg.decoder.head_dim,
+        ),
+        dtype=torch.float32,
+    )
+    self_v = torch.zeros_like(self_k)
+    pos_cursor = torch.zeros((record_slots,), dtype=torch.int64)
+
+    batched_prefill_a = decoder.prefill(
+        prompt_a,
+        self_k,
+        self_v,
+        ck_a[0],
+        cv_a[0],
+        enc_len_a,
+        pos_cursor,
+        torch.tensor([prompt_len_a], dtype=torch.int64),
+        slot=torch.tensor([0], dtype=torch.int64),
+        active=torch.tensor([True]),
+    )
+    pos_cursor[0] = prompt_len_a
+    assert torch.allclose(batched_prefill_a, ref_prefill_a, atol=1e-5)
+
+    batched_prefill_b = decoder.prefill(
+        prompt_b,
+        self_k,
+        self_v,
+        ck_b[0],
+        cv_b[0],
+        enc_len_b,
+        pos_cursor,
+        torch.tensor([prompt_len_b], dtype=torch.int64),
+        slot=torch.tensor([2], dtype=torch.int64),
+        active=torch.tensor([True]),
+    )
+    pos_cursor[2] = prompt_len_b
+    assert torch.allclose(batched_prefill_b, ref_prefill_b, atol=1e-5)
+
+    # Inactive prefill targeting a live slot must leave both live and sacrificial KV bit-identical.
+    slot0_k_before = self_k[:, 0].clone()
+    slot0_v_before = self_v[:, 0].clone()
+    decoder.prefill(
+        prompt_b,
+        self_k,
+        self_v,
+        ck_b[0],
+        cv_b[0],
+        enc_len_b,
+        pos_cursor,
+        torch.tensor([prompt_len_b], dtype=torch.int64),
+        slot=torch.tensor([0], dtype=torch.int64),
+        active=torch.tensor([False]),
+    )
+    assert torch.equal(self_k[:, 0], slot0_k_before)
+    assert torch.equal(self_v[:, 0], slot0_v_before)
+
+    # Rows 0 and 1 run permuted slots 2 and 0 while inactive padding rows 2 and 3 alias slot 0.
+    slots = torch.tensor([2, 0, 0, 0], dtype=torch.int64)
+    active = torch.tensor([True, True, False, False], dtype=torch.bool)
+    batch_ck = torch.cat([ck_b, ck_a, ck_a, ck_a], dim=0)
+    batch_cv = torch.cat([cv_b, cv_a, cv_a, cv_a], dim=0)
+    batch_enc_len = torch.cat([enc_len_b, enc_len_a, enc_len_a, enc_len_a], dim=0)
+
+    for step_idx in range(3):
+        match_bs = (slot_arange.unsqueeze(1) == slots.unsqueeze(0)) & active.unsqueeze(0)
+        slot_active = match_bs.any(dim=1)
+        slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
+        tok = torch.tensor([steps_b[step_idx], steps_a[step_idx], 0, 0], dtype=torch.int64)
+        cur_pos = pos_cursor.index_select(0, slots)
+
+        logits = decoder.decode(
+            tok,
+            self_k,
+            self_v,
+            batch_ck,
+            batch_cv,
+            batch_enc_len,
+            cur_pos,
+            slots=slots,
+            slot_active=slot_active,
+            slot_row_idx=slot_row_idx,
+            active=active,
+        )
+        assert torch.allclose(logits[0:1], ref_decode_b[step_idx], atol=1e-5)
+        assert torch.allclose(logits[1:2], ref_decode_a[step_idx], atol=1e-5)
+        for unused_slot in (1, 3):
+            assert self_k[:, unused_slot].abs().max().item() == 0.0
+            assert self_v[:, unused_slot].abs().max().item() == 0.0
+        pos_cursor = torch.where(slot_active, pos_cursor + 1, pos_cursor)
+
+    # Inactive padding rows targeting live slot 0 must not mutate slot 0 when only slot 2 is active.
+    slot0_k_before = self_k[:, 0].clone()
+    slot0_v_before = self_v[:, 0].clone()
+    only_slot2_active = torch.tensor([True, False, False, False], dtype=torch.bool)
+    match_bs = (slot_arange.unsqueeze(1) == slots.unsqueeze(0)) & only_slot2_active.unsqueeze(0)
+    slot_active = match_bs.any(dim=1)
+    slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
+    decoder.decode(
+        torch.tensor([29, 31, 33, 35], dtype=torch.int64),
+        self_k,
+        self_v,
+        batch_ck,
+        batch_cv,
+        batch_enc_len,
+        pos_cursor.index_select(0, slots),
+        slots=slots,
+        slot_active=slot_active,
+        slot_row_idx=slot_row_idx,
+        active=only_slot2_active,
+    )
+    assert torch.equal(self_k[:, 0], slot0_k_before)
+    assert torch.equal(self_v[:, 0], slot0_v_before)

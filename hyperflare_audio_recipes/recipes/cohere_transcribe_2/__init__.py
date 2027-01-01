@@ -11,9 +11,9 @@ from .config import (
 from .recipe import RECIPE_2B, RECIPE_NANO
 
 __all__ = [
+    "RECIPE_2B",
+    "RECIPE_NANO",
     "CohereDecoderConfig",
     "CohereEncoderConfig",
     "CohereTranscribe2Config",
-    "RECIPE_2B",
-    "RECIPE_NANO",
 ]

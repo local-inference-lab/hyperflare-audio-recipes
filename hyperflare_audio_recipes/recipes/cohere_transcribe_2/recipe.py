@@ -11,9 +11,10 @@ runtime.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from ignition.components.capacity import batch_capacities
 from ignition.declaration import (
     Checkpoint,
     RankCosts,
@@ -47,7 +48,9 @@ MAX_GENERATION_TOKENS = 512
 # decoder_start_token_id, and up to 512 generated tokens.
 MAX_CONTEXT_TOKENS = 576
 PREFILL_CHUNK_TOKENS = 64
-DEFAULT_FEATURE_SLOTS = 1
+DEFAULT_MAX_CONCURRENCY = 8
+MAX_CONCURRENCY_LIMIT = 16
+DEFAULT_FEATURE_SLOTS = 16
 # At 35 s, ceil(35 * 14) + 16 = 506 generated tokens, so 6 prefix + 506 = 512.
 DEFAULT_MAX_TOKENS_PER_SECOND = 14
 DEFAULT_MAX_TOKENS_OFFSET = 16
@@ -135,27 +138,52 @@ def max_generated_tokens_for_duration(duration_s: float, *, prompt_tokens: int =
     return min(max(scaled + DEFAULT_MAX_TOKENS_OFFSET, 1), remaining)
 
 
+def decode_batch_capacities(max_active: int) -> tuple[int, ...]:
+    """Return sorted decode graph batch capacities covering ``1`` through ``max_active``."""
+    if type(max_active) is not int or not 1 <= max_active <= MAX_CONCURRENCY_LIMIT:
+        raise ValueError(
+            f"max_active must be an integer in [1, {MAX_CONCURRENCY_LIMIT}], got {max_active!r}"
+        )
+    batches = [b for b in batch_capacities(max_active) if b <= max_active]
+    if max_active not in batches:
+        batches.append(max_active)
+    return tuple(sorted(batches))
+
+
 @dataclass(frozen=True)
 class CohereTranscribe2Parameters(RecipeParameters):
     """Preparation parameters for single-GPU Cohere Transcribe 2 runtime cores."""
 
-    max_concurrency: int = 1
-    max_concurrency_limit: int = 1
-    prefill_chunk: int = PREFILL_CHUNK_TOKENS
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
 
     def __post_init__(self) -> None:
-        if self.max_concurrency != 1:
+        if (
+            type(self.max_concurrency_limit) is not int
+            or not 1 <= self.max_concurrency_limit <= MAX_CONCURRENCY_LIMIT
+        ):
             raise ValueError(
-                f"Cohere Transcribe 2 requires max_concurrency == 1, got {self.max_concurrency}"
+                "Cohere Transcribe 2 requires max_concurrency_limit in "
+                f"[1, {MAX_CONCURRENCY_LIMIT}], got {self.max_concurrency_limit!r}"
             )
-        if self.max_concurrency_limit != 1:
+        if (
+            type(self.max_concurrency) is not int
+            or not 1 <= self.max_concurrency <= self.max_concurrency_limit
+        ):
             raise ValueError(
-                "Cohere Transcribe 2 requires max_concurrency_limit == 1, "
-                f"got {self.max_concurrency_limit}"
+                "Cohere Transcribe 2 requires max_concurrency in "
+                f"[1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
             )
-        if not (0 < self.prefill_chunk <= MAX_CONTEXT_TOKENS):
+        if type(self.prefill_chunk) is not int or not (0 < self.prefill_chunk <= MAX_CONTEXT_TOKENS):
             raise ValueError(
-                f"prefill_chunk must be in (0, {MAX_CONTEXT_TOKENS}], got {self.prefill_chunk}"
+                f"prefill_chunk must be in (0, {MAX_CONTEXT_TOKENS}], got {self.prefill_chunk!r}"
             )
 
 
@@ -185,6 +213,7 @@ def prepare(
         PreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),
