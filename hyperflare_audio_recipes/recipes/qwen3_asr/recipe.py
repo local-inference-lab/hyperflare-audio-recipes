@@ -9,7 +9,7 @@ run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -29,6 +29,9 @@ ASR_MAX_SAMPLES = ASR_SAMPLE_RATE * ASR_MAX_DURATION_S  # 480,000
 PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 2_048
 PREFILL_CHUNK_TOKENS = 1_024
+DEFAULT_FEATURE_SLOTS = 16
+DEFAULT_MAX_CONCURRENCY = 8
+MAX_CONCURRENCY_LIMIT = 16
 
 CANONICAL_LANGUAGES = (
     "Chinese",
@@ -148,7 +151,23 @@ _DEVICE_BYTES = 4_076_104_960
 
 @dataclass(frozen=True)
 class Qwen3AsrParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Qwen3-ASR-1.7B."""
+    """Preparation parameters for single-GPU multi-stream Qwen3-ASR-1.7B runtime cores."""
+
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"Qwen3-ASR max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
 
 
 def prepare(
@@ -168,10 +187,19 @@ def prepare(
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Qwen3-ASR preparation supports one local GPU")
-    del compile_forwards, kernel_cache
+    del compile_forwards
+    params = getattr(plan, "parameters", None)
+    if not isinstance(params, Qwen3AsrParameters):
+        params = RECIPE.parameters
     return prepare_model(
         snapshot,
-        PreparationConfig(retain_graphs=bool(retain_graphs)),
+        PreparationConfig(
+            parameters=params,
+            prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
+            kernel_cache=kernel_cache,
+            retain_graphs=bool(retain_graphs),
+        ),
         progress=progress,
         core_storage=core_storage,
     )
@@ -215,11 +243,7 @@ RECIPE = Recipe(
     ),
     context=MAX_CONTEXT_TOKENS,
     page_tokens=PAGE_TOKENS,
-    parameters=Qwen3AsrParameters(
-        max_concurrency=1,
-        max_concurrency_limit=1,
-        prefill_chunk=PREFILL_CHUNK_TOKENS,
-    ),
+    parameters=Qwen3AsrParameters(),
     ranks=MappingProxyType(
         {
             1: RankCosts(

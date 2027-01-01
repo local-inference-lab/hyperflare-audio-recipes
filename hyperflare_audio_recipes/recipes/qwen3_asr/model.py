@@ -257,6 +257,8 @@ class Qwen3AsrTextDecoder(nn.Module):
         cos, sin = _build_rope_cache(max_ctx + prefill_chunk + 16, cfg.head_dim, cfg.rope_theta, torch.device("cpu"), torch.bfloat16)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        self.register_buffer("prefill_arange", torch.arange(prefill_chunk, dtype=torch.int64), persistent=False)
+        self.register_buffer("kv_arange", torch.arange(max_ctx, dtype=torch.int64), persistent=False)
 
     def load_weights(self, snapshot_dir: str | Path) -> None:
         root = Path(snapshot_dir)
@@ -279,13 +281,13 @@ class Qwen3AsrTextDecoder(nn.Module):
                         sd["lm_head.weight"] = f.get_tensor(k)
 
         missing, unexpected = self.load_state_dict(sd, strict=False)
-        missing = [m for m in missing if m not in ("rope_cos", "rope_sin")]
+        missing = [m for m in missing if m not in ("rope_cos", "rope_sin", "prefill_arange", "kv_arange")]
         assert not missing and not unexpected, f"missing={missing}, unexpected={unexpected}"
 
-    def project_logits(self, hidden_1d: torch.Tensor) -> torch.Tensor:
+    def project_logits(self, hidden_2d: torch.Tensor) -> torch.Tensor:
         if self.lm_head is not None:
-            return self.lm_head(hidden_1d).float()
-        return F.linear(hidden_1d, self.embed_tokens.weight).float()
+            return self.lm_head(hidden_2d).float()
+        return F.linear(hidden_2d, self.embed_tokens.weight).float()
 
     @torch.no_grad()
     def prefill(
@@ -295,14 +297,20 @@ class Qwen3AsrTextDecoder(nn.Module):
         kv_v: torch.Tensor,
         pos_cursor: torch.Tensor,
         query_len: torch.Tensor,
+        *,
+        slot: torch.Tensor | None = None,
+        active: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run static `[1, prefill_chunk, H]` prefill chunk at `pos_cursor`, supporting multi-chunk or cached prefixes."""
+        """Run static `[1, prefill_chunk, H]` prefill chunk for `slot` at `pos_cursor[slot]`."""
         device = hidden.device
-        q_idx = torch.arange(self.prefill_chunk, device=device, dtype=torch.long)
-        pos = pos_cursor[0:1] + q_idx  # [prefill_chunk]
+        q_idx = self.prefill_arange
+        s_idx = torch.zeros((1,), device=device, dtype=torch.int64) if slot is None else slot.view(1).long()
+        base_pos = pos_cursor.index_select(0, s_idx)
+        pos = base_pos + q_idx  # [prefill_chunk]
         valid_q = q_idx < query_len[0:1]
-        # Route inactive padded positions >= query_len to sacrificial slot `max_ctx` so active KV slots stay clean.
-        write_pos = torch.where(valid_q, pos.clamp(0, self.max_ctx - 1), torch.full_like(pos, self.max_ctx))
+        write_valid = valid_q if active is None else (valid_q & active.view(1))
+        # Route padded or inactive positions to sacrificial slot `max_ctx` so active KV positions stay clean.
+        write_pos = torch.where(write_valid, pos.clamp(0, self.max_ctx - 1), torch.full_like(pos, self.max_ctx))
 
         c_q = self.rope_cos.index_select(0, pos.clamp(0, self.rope_cos.shape[0] - 1)).view(
             1, 1, self.prefill_chunk, self.cfg.head_dim
@@ -311,9 +319,9 @@ class Qwen3AsrTextDecoder(nn.Module):
             1, 1, self.prefill_chunk, self.cfg.head_dim
         )
 
-        kv_idx = torch.arange(self.max_ctx, device=device, dtype=torch.long).unsqueeze(0)  # [1, max_ctx]
+        kv_idx = self.kv_arange.unsqueeze(0)  # [1, max_ctx]
         q_abs = pos.unsqueeze(1)  # [prefill_chunk, 1]
-        max_valid_pos = (pos_cursor[0:1] + query_len[0:1] - 1).clamp(min=0)
+        max_valid_pos = (base_pos + query_len[0:1] - 1).clamp(0, self.max_ctx - 1)
         attn_mask = (kv_idx <= q_abs) & (kv_idx <= max_valid_pos.unsqueeze(1))
         # Ensure padded queries >= query_len attend to position 0 to prevent NaNs.
         fallback_row = kv_idx == 0
@@ -332,10 +340,19 @@ class Qwen3AsrTextDecoder(nn.Module):
             k = layer.self_attn.k_norm(k).transpose(1, 2)
             v = v.transpose(1, 2)
             q, k = _apply_rope(q, k, c_q, s_q)
-            kv_k[i, 0].index_copy_(1, write_pos, k[0])
-            kv_v[i, 0].index_copy_(1, write_pos, v[0])
-            k_all = kv_k[i, :, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
-            v_all = kv_v[i, :, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
+            k_slot = kv_k[i].index_select(0, s_idx)[0].clone()
+            v_slot = kv_v[i].index_select(0, s_idx)[0].clone()
+            k_slot.index_copy_(1, write_pos, k[0])
+            v_slot.index_copy_(1, write_pos, v[0])
+            if active is not None:
+                act_4d = active.view(1, 1, 1, 1)
+                kv_k[i].index_copy_(0, s_idx, torch.where(act_4d, k_slot.unsqueeze(0), kv_k[i].index_select(0, s_idx)))
+                kv_v[i].index_copy_(0, s_idx, torch.where(act_4d, v_slot.unsqueeze(0), kv_v[i].index_select(0, s_idx)))
+            else:
+                kv_k[i].index_copy_(0, s_idx, k_slot.unsqueeze(0))
+                kv_v[i].index_copy_(0, s_idx, v_slot.unsqueeze(0))
+            k_all = k_slot[:, : self.max_ctx, :].unsqueeze(0).repeat_interleave(rep, dim=1)
+            v_all = v_slot[:, : self.max_ctx, :].unsqueeze(0).repeat_interleave(rep, dim=1)
             attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=attn_mask)
             attn_out = attn_out.transpose(1, 2).contiguous().view(1, self.prefill_chunk, self.cfg.hidden_size)
             x = x + layer.self_attn.o_proj(attn_out)
@@ -352,31 +369,54 @@ class Qwen3AsrTextDecoder(nn.Module):
         kv_k: torch.Tensor,
         kv_v: torch.Tensor,
         pos_cursor: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
+        active: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run single-token autoregressive decode step at `pos_cursor`."""
-        pos = pos_cursor[0:1].clamp(0, self.max_ctx - 1)
-        x = self.embed_tokens(token_id).view(1, 1, self.cfg.hidden_size)
-        c_step = self.rope_cos.index_select(0, pos).view(1, 1, 1, self.cfg.head_dim)
-        s_step = self.rope_sin.index_select(0, pos).view(1, 1, 1, self.cfg.head_dim)
-        kv_idx = torch.arange(self.max_ctx, device=x.device, dtype=torch.long)
-        mask = (kv_idx <= pos).view(1, 1, 1, self.max_ctx)
+        """Run batched `[B, 1, H]` autoregressive decode across `B` rows simultaneously."""
+        bsz = token_id.numel()
+        tok = token_id.view(bsz)
+        s_ids = torch.zeros((bsz,), device=tok.device, dtype=torch.int64) if slots is None else slots.view(bsz).long()
+        pos_b = pos_cursor.index_select(0, s_ids).clamp(0, self.max_ctx - 1)
+        act_b = None if active is None else active.view(bsz)
+        write_pos = pos_b if act_b is None else torch.where(act_b, pos_b, torch.full_like(pos_b, self.max_ctx))
+
+        x = self.embed_tokens(tok).view(bsz, 1, self.cfg.hidden_size)
+        c_step = self.rope_cos.index_select(0, pos_b).view(bsz, 1, 1, self.cfg.head_dim)
+        s_step = self.rope_sin.index_select(0, pos_b).view(bsz, 1, 1, self.cfg.head_dim)
+        mask = (self.kv_arange.unsqueeze(0) <= pos_b.unsqueeze(1)).view(bsz, 1, 1, self.max_ctx)
         rep = self.cfg.num_attention_heads // self.cfg.num_key_value_heads
+        rec_slots = kv_k.shape[1]
 
         for i, layer in enumerate(self.layers):
             xn = layer.input_layernorm(x)
-            q = layer.self_attn.q_proj(xn).view(1, 1, self.cfg.num_attention_heads, self.cfg.head_dim)
-            k = layer.self_attn.k_proj(xn).view(1, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
-            v = layer.self_attn.v_proj(xn).view(1, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            q = layer.self_attn.q_proj(xn).view(bsz, 1, self.cfg.num_attention_heads, self.cfg.head_dim)
+            k = layer.self_attn.k_proj(xn).view(bsz, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            v = layer.self_attn.v_proj(xn).view(bsz, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
             q = layer.self_attn.q_norm(q).transpose(1, 2)
             k = layer.self_attn.k_norm(k).transpose(1, 2)
             v = v.transpose(1, 2)
             q, k = _apply_rope(q, k, c_step, s_step)
-            kv_k[i, 0].index_copy_(1, pos, k[0])
-            kv_v[i, 0].index_copy_(1, pos, v[0])
-            k_all = kv_k[i, :, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
-            v_all = kv_v[i, :, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
+
+            k_batch = kv_k[i].index_select(0, s_ids)
+            v_batch = kv_v[i].index_select(0, s_ids)
+            wp_idx = write_pos.view(bsz, 1, 1, 1).expand(bsz, self.cfg.num_key_value_heads, 1, self.cfg.head_dim)
+            k_batch = k_batch.scatter(2, wp_idx, k)
+            v_batch = v_batch.scatter(2, wp_idx, v)
+            if slot_active is not None and slot_row_idx is not None:
+                m4 = slot_active.view(rec_slots, 1, 1, 1)
+                kv_k[i].copy_(torch.where(m4, k_batch.index_select(0, slot_row_idx), kv_k[i]))
+                kv_v[i].copy_(torch.where(m4, v_batch.index_select(0, slot_row_idx), kv_v[i]))
+            else:
+                kv_k[i].index_copy_(0, s_ids, k_batch)
+                kv_v[i].index_copy_(0, s_ids, v_batch)
+
+            k_all = k_batch[:, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
+            v_all = v_batch[:, :, : self.max_ctx, :].repeat_interleave(rep, dim=1)
             attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask)
-            attn_out = attn_out.transpose(1, 2).contiguous().view(1, 1, self.cfg.hidden_size)
+            attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.cfg.hidden_size)
             x = x + layer.self_attn.o_proj(attn_out)
             x = x + layer.mlp(layer.post_attention_layernorm(x))
 

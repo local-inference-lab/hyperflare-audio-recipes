@@ -9,7 +9,7 @@ run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -26,6 +26,7 @@ from hyperflare_audio_recipes.parameters import AudioStreamSpec
 STREAM_SPEC = AudioStreamSpec(sample_rate=24_000, channels=1, samples_per_step=1_920)
 PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 4_096
+PREFILL_CHUNK_TOKENS = 512
 MAX_REF_AUDIO_SECONDS = 10
 MAX_REF_AUDIO_SAMPLES = STREAM_SPEC.sample_rate * MAX_REF_AUDIO_SECONDS
 
@@ -33,6 +34,10 @@ MAX_CONTEXT_TOKENS_1B7 = 2_048
 PREFILL_CHUNK_TOKENS_1B7 = 512
 MAX_REF_AUDIO_SECONDS_1B7 = 30
 MAX_REF_AUDIO_SAMPLES_1B7 = STREAM_SPEC.sample_rate * MAX_REF_AUDIO_SECONDS_1B7
+
+DEFAULT_FEATURE_SLOTS = 16
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_CONCURRENCY_LIMIT = 8
 
 DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 16
 DEFAULT_MAX_TOKENS_OFFSET = 32
@@ -100,7 +105,23 @@ _DEVICE_BYTES_1B7 = 4_503_539_716
 
 @dataclass(frozen=True)
 class Qwen3TtsParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Qwen3-TTS-12Hz."""
+    """Preparation parameters for single-GPU multi-stream Qwen3-TTS-12Hz runtime cores."""
+
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"Qwen3-TTS max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
 
 
 def prepare(
@@ -120,10 +141,21 @@ def prepare(
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Qwen3-TTS preparation supports one local GPU")
-    del compile_forwards, kernel_cache
+    del compile_forwards
+    params = getattr(plan, "parameters", None)
+    if not isinstance(params, Qwen3TtsParameters):
+        params = RECIPE_0B6.parameters
     return prepare_model(
         snapshot,
-        PreparationConfig(retain_graphs=bool(retain_graphs), enable_icl=False),
+        PreparationConfig(
+            parameters=params,
+            prefill_chunk=params.prefill_chunk,
+            max_context=max(512, params.prefill_chunk),
+            max_active=params.max_concurrency,
+            kernel_cache=kernel_cache,
+            retain_graphs=bool(retain_graphs),
+            enable_icl=False,
+        ),
         progress=progress,
         core_storage=core_storage,
     )
@@ -146,16 +178,22 @@ def prepare_1b7(
 
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("Qwen3-TTS preparation supports one local GPU")
-    del compile_forwards, kernel_cache
+    del compile_forwards
+    params = getattr(plan, "parameters", None)
+    if not isinstance(params, Qwen3TtsParameters):
+        params = RECIPE_1B7.parameters
     return prepare_model(
         snapshot,
         PreparationConfig(
-            prefill_chunk=PREFILL_CHUNK_TOKENS_1B7,
-            max_context=MAX_CONTEXT_TOKENS_1B7,
+            parameters=params,
+            prefill_chunk=params.prefill_chunk,
+            max_context=max(MAX_CONTEXT_TOKENS_1B7, params.prefill_chunk),
+            max_active=params.max_concurrency,
             max_ref_audio_samples=MAX_REF_AUDIO_SAMPLES_1B7,
             enable_icl=True,
             model_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
             served_model_name=RECIPE_1B7.served_model_name,
+            kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),
         progress=progress,
@@ -225,11 +263,7 @@ RECIPE_1B7 = Recipe(
     ),
     context=MAX_CONTEXT_TOKENS_1B7,
     page_tokens=PAGE_TOKENS,
-    parameters=Qwen3TtsParameters(
-        max_concurrency=1,
-        max_concurrency_limit=1,
-        prefill_chunk=PREFILL_CHUNK_TOKENS_1B7,
-    ),
+    parameters=Qwen3TtsParameters(prefill_chunk=PREFILL_CHUNK_TOKENS_1B7),
     ranks=MappingProxyType(
         {
             1: RankCosts(

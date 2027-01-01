@@ -305,12 +305,194 @@ class TalkerModel(nn.Module):
                     sd["text_projection.2.bias"] = t
                 elif k.startswith("talker.code_predictor.model."):
                     sd["code_predictor." + k[len("talker.code_predictor.model.") :]] = t
-                elif k.startswith("talker.code_predictor.lm_head."):
-                    sd["code_predictor." + k[len("talker.code_predictor.") :]] = t
-                elif k.startswith("talker.code_predictor.small_to_mtp_projection."):
+                elif k.startswith(("talker.code_predictor.lm_head.", "talker.code_predictor.small_to_mtp_projection.")):
                     sd["code_predictor." + k[len("talker.code_predictor.") :]] = t
         missing, unexpected = self.load_state_dict(sd, strict=True)
         assert not missing and not unexpected
+
+    @torch.no_grad()
+    def prefill(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_k: torch.Tensor,
+        kv_v: torch.Tensor,
+        valid_prefill_len: torch.Tensor,
+        *,
+        slot: torch.Tensor | None = None,
+        active: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run `[1, seqlen, H]` causal Talker prefill for `slot`, returning `(logits, h_last)`."""
+        seqlen = hidden.shape[1]
+        max_ctx = kv_k.shape[3]
+        s_idx = torch.zeros((1,), device=hidden.device, dtype=torch.int64) if slot is None else slot.view(1).long()
+        c_q = cos[:seqlen].unsqueeze(0).unsqueeze(0)
+        s_q = sin[:seqlen].unsqueeze(0).unsqueeze(0)
+        rep = self.cfg.num_attention_heads // self.cfg.num_key_value_heads
+
+        x = hidden
+        for i, layer in enumerate(self.layers):
+            xn = layer.input_layernorm(x)
+            q = layer.self_attn.q_proj(xn).view(1, seqlen, self.cfg.num_attention_heads, self.cfg.head_dim)
+            k = layer.self_attn.k_proj(xn).view(1, seqlen, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            v = layer.self_attn.v_proj(xn).view(1, seqlen, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            if layer.self_attn.q_norm is not None:
+                q = layer.self_attn.q_norm(q)
+            if layer.self_attn.k_norm is not None:
+                k = layer.self_attn.k_norm(k)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            q, k = _apply_rope(q, k, c_q, s_q)
+
+            prev_k = kv_k[i].index_select(0, s_idx)
+            prev_v = kv_v[i].index_select(0, s_idx)
+            if seqlen < max_ctx:
+                new_k = torch.cat([k, prev_k[:, :, seqlen:, :]], dim=2)
+                new_v = torch.cat([v, prev_v[:, :, seqlen:, :]], dim=2)
+            else:
+                new_k = k[:, :, :max_ctx, :]
+                new_v = v[:, :, :max_ctx, :]
+            if active is not None:
+                act_4d = active.view(1, 1, 1, 1)
+                new_k = torch.where(act_4d, new_k, prev_k)
+                new_v = torch.where(act_4d, new_v, prev_v)
+            kv_k[i].index_copy_(0, s_idx, new_k)
+            kv_v[i].index_copy_(0, s_idx, new_v)
+
+            k_rep = k.repeat_interleave(rep, dim=1) if rep != 1 else k
+            v_rep = v.repeat_interleave(rep, dim=1) if rep != 1 else v
+            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=(seqlen > 1))
+            attn_out = attn_out.transpose(1, 2).contiguous().view(1, seqlen, self.cfg.num_attention_heads * self.cfg.head_dim)
+            x = x + layer.self_attn.o_proj(attn_out)
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+        last_pos = (valid_prefill_len.view(1) - 1).clamp(0, seqlen - 1)
+        h_last = self.norm(x.index_select(1, last_pos))
+        logits = self.codec_head(h_last[:, 0, :]).float()
+        return logits, h_last
+
+    @torch.no_grad()
+    def decode(
+        self,
+        last_embed_sum: torch.Tensor,
+        trailing_text_ids: torch.Tensor,
+        decode_step: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_k: torch.Tensor,
+        kv_v: torch.Tensor,
+        pos_cursor: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run batched `[B, 1, H]` Talker decode across `B` rows, returning `(logits, h)`."""
+        s_ids = (
+            torch.zeros((1,), device=last_embed_sum.device, dtype=torch.int64)
+            if slots is None
+            else slots.long().view(-1)
+        )
+        bsz = s_ids.numel()
+        max_ctx = kv_k.shape[3]
+        rec_slots = kv_k.shape[1]
+
+        step_b = decode_step.index_select(0, s_ids).clamp(0, trailing_text_ids.shape[1] - 1)
+        slot_trailing = trailing_text_ids.index_select(0, s_ids)
+        t_next_id = torch.gather(slot_trailing, 1, step_b.unsqueeze(1)).squeeze(1)
+        t_next_emb = self.text_projection(self.text_embedding(t_next_id)).view(bsz, 1, self.cfg.hidden_size)
+        x = last_embed_sum.index_select(0, s_ids) + t_next_emb
+
+        pos_b = pos_cursor.index_select(0, s_ids).clamp(0, max_ctx - 1)
+        c_step = cos.index_select(0, pos_b).view(bsz, 1, 1, self.cfg.head_dim)
+        s_step = sin.index_select(0, pos_b).view(bsz, 1, 1, self.cfg.head_dim)
+        kv_idx = torch.arange(max_ctx, device=x.device, dtype=torch.int64)
+        mask = (kv_idx.unsqueeze(0) <= pos_b.unsqueeze(1)).view(bsz, 1, 1, max_ctx)
+        rep = self.cfg.num_attention_heads // self.cfg.num_key_value_heads
+
+        for i, layer in enumerate(self.layers):
+            xn = layer.input_layernorm(x)
+            q = layer.self_attn.q_proj(xn).view(bsz, 1, self.cfg.num_attention_heads, self.cfg.head_dim)
+            k = layer.self_attn.k_proj(xn).view(bsz, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            v = layer.self_attn.v_proj(xn).view(bsz, 1, self.cfg.num_key_value_heads, self.cfg.head_dim)
+            if layer.self_attn.q_norm is not None:
+                q = layer.self_attn.q_norm(q)
+            if layer.self_attn.k_norm is not None:
+                k = layer.self_attn.k_norm(k)
+            q = q.transpose(1, 2)
+            k = k.transpose(1, 2)
+            v = v.transpose(1, 2)
+            q, k = _apply_rope(q, k, c_step, s_step)
+
+            k_batch = kv_k[i].index_select(0, s_ids)
+            v_batch = kv_v[i].index_select(0, s_ids)
+            wp_idx = pos_b.view(bsz, 1, 1, 1).expand(bsz, self.cfg.num_key_value_heads, 1, self.cfg.head_dim)
+            k_batch = k_batch.scatter(2, wp_idx, k)
+            v_batch = v_batch.scatter(2, wp_idx, v)
+            if slot_active is not None and slot_row_idx is not None:
+                m4 = slot_active.view(rec_slots, 1, 1, 1)
+                kv_k[i].copy_(torch.where(m4, k_batch.index_select(0, slot_row_idx), kv_k[i]))
+                kv_v[i].copy_(torch.where(m4, v_batch.index_select(0, slot_row_idx), kv_v[i]))
+            else:
+                kv_k[i].index_copy_(0, s_ids, k_batch)
+                kv_v[i].index_copy_(0, s_ids, v_batch)
+
+            k_all = k_batch[:, :, :max_ctx, :].repeat_interleave(rep, dim=1) if rep != 1 else k_batch[:, :, :max_ctx, :]
+            v_all = v_batch[:, :, :max_ctx, :].repeat_interleave(rep, dim=1) if rep != 1 else v_batch[:, :, :max_ctx, :]
+            attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask)
+            attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.cfg.num_attention_heads * self.cfg.head_dim)
+            x = x + layer.self_attn.o_proj(attn_out)
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+
+        h = self.norm(x)
+        logits = self.codec_head(h[:, 0, :]).float()
+        return logits, h
+
+    @torch.no_grad()
+    def decode_audio_step(
+        self,
+        h: torch.Tensor,
+        c0: torch.Tensor,
+        cp_cos: torch.Tensor,
+        cp_sin: torch.Tensor,
+        decoder: SpeechTokenizer12HzDecoder,
+        code_ring: torch.Tensor,
+        ring_len: torch.Tensor,
+        last_embed_sum: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Predict 15 residual RVQ codes for `[B]` frames, update per-slot ring state, and decode `[B, 1, upsample_rate]` PCM."""
+        bsz = h.shape[0]
+        s_ids = torch.zeros((bsz,), device=h.device, dtype=torch.int64) if slots is None else slots.long().view(bsz)
+        c0_clamped = c0.view(bsz).clamp(0, self.cfg.code_predictor.vocab_size - 1)
+        c0_emb = self.codec_embedding(c0_clamped).unsqueeze(1)
+        c_res, emb_sum = self.code_predictor.predict_residual(h, c0_emb, cp_cos, cp_sin)
+        new_embed_sum = c0_emb + emb_sum
+        frame_codes = torch.cat([c0_clamped.unsqueeze(1), c_res], dim=-1)
+
+        vocoder_window = code_ring.shape[2]
+        ring_b = code_ring.index_select(0, s_ids)
+        next_ring_b = torch.cat([ring_b[:, :, 1:], frame_codes.unsqueeze(2)], dim=2)
+        next_ring_len_b = (ring_len.index_select(0, s_ids) + 1).clamp(max=vocoder_window)
+
+        rec_slots = code_ring.shape[0]
+        if slot_active is not None and slot_row_idx is not None:
+            m3 = slot_active.view(rec_slots, 1, 1)
+            last_embed_sum.copy_(torch.where(m3, new_embed_sum.index_select(0, slot_row_idx), last_embed_sum))
+            code_ring.copy_(torch.where(m3, next_ring_b.index_select(0, slot_row_idx), code_ring))
+            ring_len.copy_(torch.where(slot_active, next_ring_len_b.index_select(0, slot_row_idx), ring_len))
+        else:
+            last_embed_sum.index_copy_(0, s_ids, new_embed_sum)
+            code_ring.index_copy_(0, s_ids, next_ring_b)
+            ring_len.index_copy_(0, s_ids, next_ring_len_b)
+
+        samples_per_step = decoder.cfg.upsample_rate
+        return decoder(next_ring_b, valid_len=next_ring_len_b)[:, :, -samples_per_step:]
 
 
 class SnakeBeta(nn.Module):
@@ -523,8 +705,8 @@ class SpeechTokenizer12HzDecoder(nn.Module):
             q_rest = q_rest + F.embedding(codes[:, i + 1, :], self.rvq_rest_codebooks[i]).transpose(1, 2)
         x = q_first + self.rvq_rest_out(q_rest)  # [B, 512, T]
         if valid_len is not None:
-            t_idx = torch.arange(x.shape[2], device=x.device)
-            valid_mask = (t_idx >= (x.shape[2] - valid_len)).to(x.dtype).view(1, 1, -1)
+            t_idx = torch.arange(x.shape[2], device=x.device).unsqueeze(0)
+            valid_mask = (t_idx >= (x.shape[2] - valid_len.view(-1, 1))).to(x.dtype).unsqueeze(1)
             x = x * valid_mask
         x = self.pre_conv(x).transpose(1, 2)  # [B, T, 1024]
         x = self.pre_in(x)
