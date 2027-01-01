@@ -5,6 +5,13 @@
 Audio and speech model recipes and preparation components for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 
+## Registered recipes
+
+| Alias | Checkpoint | Output geometry | Quantization flags | Notes |
+| --- | --- | --- | --- | --- |
+| `moshiko-pytorch-bf16` | `kyutai/moshiko-pytorch-bf16` (`2bfc9ae6`) | `24,000 Hz` mono `AUDIO_PCM_F32` (`1,920` samples / `80 ms` per decode step) | `--quantization {bf16,mxfp8}` | Multi-stream (`--max-concurrency` default `4`, up to `8`) 7B Temporal + 8-codebook DepFormer + Mimi 24 kHz speech-dialogue core with GPU `AUDIO_ENCODE` spoken-prompt conditioning (up to `15.0 s`, `8` feature slots by default) and `3,008`-frame (`240.6 s`) context. |
+| `qwen3-tts-0.6b-base` | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | `24,000 Hz` mono `AUDIO_PCM_F32` (`1,920` samples / `80 ms` per decode step) | `bf16` | Autoregressive 12.5 Hz 16-codebook speech synthesis with GPU `AUDIO_ENCODE` zero-shot speaker conditioning. |
+
 ## Repository layout
 
 - `hyperflare_audio_recipes/recipes/` — audio/speech model recipes registered
@@ -22,7 +29,8 @@ Install dependencies and export a runtime core:
 
 ```sh
 uv sync --extra test
-.venv/bin/ignition-audio export RECIPE --gpus 0
+.venv/bin/ignition-audio export moshiko-pytorch-bf16 --gpus 0
+.venv/bin/ignition-audio export moshiko-pytorch-bf16 --quantization mxfp8 --gpus 0
 ```
 
 Serve the exported core with the native `flare` binary from
