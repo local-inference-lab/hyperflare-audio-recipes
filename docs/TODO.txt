@@ -1,1 +1,2 @@
 - Add Qwen3-TTS recipe (CustomVoice, VoiceDesign, and Base zero-shot voice cloning) with GPU export and live `/v1/audio/speech` + `/v1/audio/voices` serving qualification.
+- Cohere Transcribe 2 optional extensions: add word-level timestamps via `aux_ctc` alignment heads, support clips longer than 35 s via chunking, and add a dedicated per-request `transcript_mode` contract field to replace overloading `prompt`. Remove when each capability is implemented and qualified on GPU export and live `/v1/audio/transcriptions` serving.

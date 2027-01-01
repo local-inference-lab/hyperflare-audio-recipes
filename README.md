@@ -16,13 +16,23 @@ Audio and speech model recipes and preparation components for
   and the `ignition-audio` CLI entrypoint.
 - `tests/` — CPU contract/unit tests and CUDA/serving integration tests.
 
+## Registered recipes
+
+| Alias | Served model name | Upstream repository | Task | Qualification status |
+| --- | --- | --- | --- | --- |
+| `qwen3-tts-0.6b-base` | Qwen3-TTS-12Hz-0.6B-Base | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | Text-to-speech | Recipe declaration present; GPU export and serving qualification tracked in [docs/TODO.txt](docs/TODO.txt) |
+| `cohere-transcribe-2-2b` | Cohere Transcribe 2 | `CohereLabs/cohere-transcribe-2.0` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
+| `cohere-transcribe-2-nano` | Cohere Transcribe 2 Nano | `CohereLabs/cohere-transcribe-2.0-nano` | Speech-to-text (ASR) | Qualified on SM120 (gb202) single-GPU export and live /v1/audio/transcriptions serving; SM103 and SM121 not yet tested |
+
 ## Usage
 
 Install dependencies and export a runtime core:
 
 ```sh
 uv sync --extra test
-.venv/bin/ignition-audio export RECIPE --gpus 0
+.venv/bin/ignition-audio export cohere-transcribe-2-2b --gpus 0
+# Or the smaller variant:
+.venv/bin/ignition-audio export cohere-transcribe-2-nano --gpus 0
 ```
 
 Serve the exported core with the native `flare` binary from
@@ -31,6 +41,44 @@ Serve the exported core with the native `flare` binary from
 ```sh
 flare run CORE
 ```
+
+### Cohere Transcribe 2 transcription requests
+
+Send a mono or convertible 16 kHz WAV clip to `/v1/audio/transcriptions`:
+
+```sh
+curl http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F model="Cohere Transcribe 2" \
+  -F file=@clip.wav \
+  -F language=en
+```
+
+- Omit `language` (or pass `auto`) to select `<|unklang|>` automatic language
+  identification.
+- Omit `prompt` to select the default `verbatim` transcript mode. Passing
+  `prompt="clean"` (case-insensitive) selects `clean` mode. Passing
+  `prompt="verbatim"` or any free-form hotword text is rejected because the
+  prompt template defaults to `verbatim` and accepts no custom prompt text.
+- Supported languages (14 ISO codes): `ar`, `de`, `el`, `en`, `es`, `fr`, `it`,
+  `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`.
+
+#### Scope and limitations
+
+- Audio input is WAV only, single clip per request, `16` to `560,000` samples
+  at 16 kHz mono (up to `35` seconds).
+- Single-GPU cores (`max_concurrency == 1`) with `page_tokens == 64` and
+  `context == 576` tokens (9 pages holding `5` host prompt tokens, `1` in-graph
+  prepended decoder start token, and a duration-scaled default generation cap
+  of `ceil(duration_s * 14) + 16` — at most `506` generated tokens for a 35 s
+  clip, keeping total sequence length within the checkpoint's `512`-token
+  `max_length`).
+- Response formats: `json`, `text`, and `verbose_json`, plus SSE streaming for
+  `json`. `srt`, `vtt`, and `diarized_json` are unsupported.
+- Unsupported features rejected with HTTP 400: `timestamp_granularities` (word
+  timestamps), `/v1/audio/translations`, `chunking_strategy`, speaker
+  diarization, streaming audio input, and custom hotword prompts (including
+  explicit `prompt="verbatim"`).
+- Dedicated ASR cores reject chat and text-completion routes with HTTP 400.
 
 Run the CPU test suite:
 
