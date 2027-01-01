@@ -30,7 +30,6 @@ from ignition.declaration import (
     SamplingDefaults,
     SamplingRange,
 )
-
 from ignition.parameters import ParameterScope, param
 
 from ..whisper_turbo.recipe import (
@@ -86,6 +85,7 @@ def prepare(
     if not isinstance(params, WhisperRichParameters):
         if isinstance(params, WhisperTurboParameters):
             params = WhisperRichParameters(
+                max_concurrency=params.max_concurrency,
                 quantization=params.quantization,
                 prefill_chunk=params.prefill_chunk,
             )
@@ -96,6 +96,7 @@ def prepare(
         RichPreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),

@@ -27,6 +27,10 @@ cap = reg["whisper-large-turbo-audio-captioning-v1.0"]
 rich = reg["whisper-large-v3-turbo-rich"]
 assert cap.served_model_name == "cahya/whisper-large-turbo-audio-captioning-v1.0"
 assert rich.served_model_name == "openai/whisper-large-v3-turbo-rich"
+assert cap.parameters.max_concurrency == 8
+assert cap.parameters.max_concurrency_limit == 16
+assert rich.parameters.max_concurrency == 8
+assert rich.parameters.max_concurrency_limit == 16
 assert "torch" not in sys.modules
 """
     res = subprocess.run(
@@ -42,6 +46,7 @@ assert "torch" not in sys.modules
 def test_whisper_prompt_templates_parameterize_timestamps() -> None:
     """Verify `WHISPER_PROMPT_TEMPLATE` and `WHISPER_TRANSLATION_PROMPT_TEMPLATE` toggle `<|notimestamps|>`."""
     from jinja2 import Template
+
     from hyperflare_audio_recipes.recipes.whisper_turbo.recipe import (
         WHISPER_PROMPT_TEMPLATE,
         WHISPER_TRANSLATION_PROMPT_TEMPLATE,

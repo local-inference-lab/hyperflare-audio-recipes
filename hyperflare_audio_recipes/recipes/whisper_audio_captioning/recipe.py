@@ -62,6 +62,7 @@ def prepare(
         PreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
             model_id="cahya/whisper-large-turbo-audio-captioning-v1.0",

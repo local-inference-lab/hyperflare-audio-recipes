@@ -118,7 +118,7 @@ def runtime_assets(snapshot: str | Path) -> dict[str, dict[str, str]]:
 
             tok = AutoTokenizer.from_pretrained(str(snap), local_files_only=True, use_fast=True)
             tokenizer_asset = verified_text_asset(tok.backend_tokenizer.to_str())
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):
             tokenizer_asset = None
     if tokenizer_asset is None:
         if (snap / "tokenizer.json").is_file():
@@ -189,9 +189,9 @@ def _session_identity(snap: Path, config: PreparationConfig) -> str:
         "prefill_chunk": config.prefill_chunk,
         "max_context": config.max_context,
         "max_active": config.max_active,
-        "feature_slots": config.feature_slots,
+        "feature_slots": max(config.feature_slots, request_capacity(config.max_active)),
         "default_language": config.default_language,
-        "contract": "whisper_turbo.v2",
+        "contract": "whisper_turbo.v3",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -464,8 +464,6 @@ def prepare(
         slot_ck = cross_kv_k.index_select(0, safe_slot)[0]
         slot_cv = cross_kv_v.index_select(0, safe_slot)[0]
 
-        # Detect omitted language token (`<|startoftranscript|>` not immediately followed by `50259..50358`)
-        # and splice the 1-token in-graph `<|startoftranscript|>` language-ID prediction with zero host sync.
         valid_in = prefill_arange < n_tok
         is_sot = (t_ids == cfg.decoder_start_token_id) & valid_in
         has_sot = is_sot.any().view(1)
