@@ -9,7 +9,7 @@ run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -28,6 +28,7 @@ MAX_OUT_SAMPLES = 32 * 480  # 15_360 samples (up to 32 mel frames @ 480 samples/
 STREAM_SPEC = AudioStreamSpec(sample_rate=SAMPLE_RATE, channels=1, samples_per_step=MAX_OUT_SAMPLES)
 PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 4_096
+PREFILL_CHUNK_TOKENS = 512
 MAX_REF_AUDIO_SECONDS = 15
 MAX_REF_AUDIO_SAMPLES = SAMPLE_RATE * MAX_REF_AUDIO_SECONDS  # 360_000 samples (covers 14.52 s ref_audio_en.wav)
 CHUNK_SPEECH_TOKENS = 8  # 8 S3 tokens (320 ms) synthesized per decode_1 step
@@ -35,7 +36,9 @@ CHUNK_SPEECH_TOKENS = 8  # 8 S3 tokens (320 ms) synthesized per decode_1 step
 # 4 chunks/input token + 8 chunks offset = 1.28 s/input token + 2.56 s headroom.
 DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 4
 DEFAULT_MAX_TOKENS_OFFSET = 8
-DEFAULT_FEATURE_SLOTS = 2
+DEFAULT_FEATURE_SLOTS = 8
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_CONCURRENCY_LIMIT = 8
 SPEECH_LANGUAGES = ("en", "zh")
 DEFAULT_SPEECH_LANGUAGE = "en"
 PINNED_DEFAULT_VOICE_REPO = "malaiwah/MiniCPM-o-5_5-FLARE"
@@ -52,8 +55,17 @@ _DEVICE_BYTES = 1_709_505_400
 
 @dataclass(frozen=True)
 class MiniCPMTtsParameters(RecipeParameters):
-    """Preparation parameters for single-GPU MiniCPM-o 5.5 speech synthesis."""
+    """Preparation parameters for single-GPU multi-stream MiniCPM-o 5.5 speech synthesis."""
 
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
     default_voice_wav: str = param(
         "",
         flag="--default-voice-wav",
@@ -66,6 +78,12 @@ class MiniCPMTtsParameters(RecipeParameters):
         help="optional path to a custom 24 kHz/16 kHz mono WAV baked in as the built-in default voice when ref_audio is omitted",
         status_label=lambda v: f"default voice {v}" if v else None,
     )
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"MiniCPM-o 5.5 max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
 
 
 def prepare(
@@ -86,10 +104,15 @@ def prepare(
     if plan.world_size != 1 or ranks is not None:
         raise ValueError("MiniCPM-o 5.5 speech preparation supports one local GPU")
     del compile_forwards, kernel_cache
+    params = getattr(plan, "parameters", None)
+    if not isinstance(params, MiniCPMTtsParameters):
+        params = RECIPE.parameters
     return prepare_model(
         snapshot,
         PreparationConfig(
-            parameters=plan.parameters,
+            parameters=params,
+            prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             retain_graphs=bool(retain_graphs),
         ),
         progress=progress,
@@ -129,7 +152,8 @@ RECIPE = Recipe(
     ranks=MappingProxyType(
         {
             1: RankCosts(
-                state_row_bytes=64 * 1024,
+                # Per-slot rolling Conformer + 10-step DiT streaming caches, HiFT ring state, and request metadata.
+                state_row_bytes=66 * 1024 * 1024,
                 page_bytes=20 * 2 * 12 * 64 * PAGE_TOKENS * 2,
             )
         }

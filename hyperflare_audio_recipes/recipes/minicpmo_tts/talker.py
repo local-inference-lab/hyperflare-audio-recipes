@@ -197,18 +197,47 @@ class MiniCPMTtsTalker(nn.Module):
         sin: Tensor,
         kv_k: Tensor,
         kv_v: Tensor,
+        *,
+        slot: Tensor | None = None,
+        pos_offset: Tensor | None = None,
+        active: Tensor | None = None,
     ) -> Tensor:
-        """Run static-length [1, L_max, H] prefill masked to `valid_len` and return last valid hidden [1, 1, H]."""
+        """Run static-length `[1, L_max, H]` causal prefill for `slot` and return normalized `[1, 1, H]`."""
         _, seqlen, hidden = x.shape
         n_heads = self.cfg.num_attention_heads
         n_kv = self.cfg.num_key_value_heads
         head_dim = self.cfg.head_dim
-        c = cos[:seqlen].view(1, 1, seqlen, head_dim)
-        s = sin[:seqlen].view(1, 1, seqlen, head_dim)
-        idx = torch.arange(seqlen, device=x.device)
-        valid_q = idx < valid_len.view(-1, 1)  # [1, L]
-        causal = idx.view(seqlen, 1) >= idx.view(1, seqlen)
-        mask = causal.unsqueeze(0).unsqueeze(0) & valid_q.view(1, 1, 1, seqlen)
+        max_ctx = kv_k.shape[3]
+        s_idx = torch.zeros((1,), device=x.device, dtype=torch.int64) if slot is None else slot.view(1).long()
+        act = torch.ones((1,), device=x.device, dtype=torch.bool) if active is None else active.view(1).bool()
+        base_pos = (
+            torch.zeros((1,), device=x.device, dtype=torch.int64)
+            if pos_offset is None
+            else pos_offset.view(1).long()
+        )
+        safe_len = valid_len.view(1).long().clamp(1, seqlen)
+
+        q_idx = torch.arange(seqlen, device=x.device, dtype=torch.int64)
+        q_pos = (base_pos + q_idx).clamp(0, max_ctx - 1)
+        c = cos.index_select(0, q_pos).view(1, 1, seqlen, head_dim)
+        s = sin.index_select(0, q_pos).view(1, 1, seqlen, head_dim)
+        valid_q = q_idx < safe_len  # [seqlen]
+
+        kv_idx = torch.arange(max_ctx, device=x.device, dtype=torch.int64)
+        src_q = (kv_idx - base_pos).clamp(0, seqlen - 1)
+        in_write = (kv_idx >= base_pos) & (kv_idx < (base_pos + safe_len))
+        keep_prefix = kv_idx < base_pos
+
+        if pos_offset is None:
+            causal = q_idx.view(seqlen, 1) >= q_idx.view(1, seqlen)
+            mask = causal.unsqueeze(0).unsqueeze(0) & valid_q.view(1, 1, 1, seqlen)
+        else:
+            max_valid_pos = (base_pos + safe_len - 1).clamp(0, max_ctx - 1)
+            causal_kv = (kv_idx.unsqueeze(0) <= q_pos.unsqueeze(1)) & (
+                kv_idx.unsqueeze(0) <= max_valid_pos.unsqueeze(1)
+            )
+            fallback_row = kv_idx.unsqueeze(0) == 0
+            mask = torch.where(valid_q.unsqueeze(1), causal_kv, fallback_row).view(1, 1, seqlen, max_ctx)
 
         for i, layer in enumerate(self.layers):
             xn = layer.input_layernorm(x)
@@ -216,19 +245,44 @@ class MiniCPMTtsTalker(nn.Module):
             k = layer.self_attn.k_proj(xn).view(1, seqlen, n_kv, head_dim).transpose(1, 2)
             v = layer.self_attn.v_proj(xn).view(1, seqlen, n_kv, head_dim).transpose(1, 2)
             q, k = apply_llama_rope(q, k, c, s)
-            k_mask = valid_q.view(1, 1, seqlen, 1).to(k.dtype)
-            kv_k[i, 0, :, :seqlen, :].copy_((k * k_mask)[0])
-            kv_v[i, 0, :, :seqlen, :].copy_((v * k_mask)[0])
+
+            cur_k = kv_k[i].index_select(0, s_idx)[0]
+            cur_v = kv_v[i].index_select(0, s_idx)[0]
+            k_gathered = k[0].index_select(1, src_q)
+            v_gathered = v[0].index_select(1, src_q)
+            cand_k = torch.where(
+                in_write.view(1, max_ctx, 1),
+                k_gathered,
+                torch.where(keep_prefix.view(1, max_ctx, 1), cur_k, torch.zeros_like(cur_k)),
+            )
+            cand_v = torch.where(
+                in_write.view(1, max_ctx, 1),
+                v_gathered,
+                torch.where(keep_prefix.view(1, max_ctx, 1), cur_v, torch.zeros_like(cur_v)),
+            )
+            next_k = torch.where(act.view(1, 1, 1), cand_k, cur_k)
+            next_v = torch.where(act.view(1, 1, 1), cand_v, cur_v)
+            kv_k[i].index_copy_(0, s_idx, next_k.unsqueeze(0))
+            kv_v[i].index_copy_(0, s_idx, next_v.unsqueeze(0))
+
+            if pos_offset is None:
+                k_mask = valid_q.view(1, 1, seqlen, 1).to(k.dtype)
+                k_attn = k * k_mask
+                v_attn = v * k_mask
+            else:
+                k_attn = cand_k.unsqueeze(0)
+                v_attn = cand_v.unsqueeze(0)
+
             if n_kv != n_heads:
                 rep = n_heads // n_kv
-                k = k.repeat_interleave(rep, dim=1)
-                v = v.repeat_interleave(rep, dim=1)
-            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+                k_attn = k_attn.repeat_interleave(rep, dim=1)
+                v_attn = v_attn.repeat_interleave(rep, dim=1)
+            attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             attn_out = attn_out.transpose(1, 2).contiguous().view(1, seqlen, hidden)
             x = x + layer.self_attn.o_proj(attn_out)
             x = x + layer.mlp(layer.post_attention_layernorm(x))
 
-        last_idx = (valid_len - 1).clamp(0, seqlen - 1).view(1, 1, 1).expand(1, 1, hidden)
+        last_idx = (safe_len - 1).clamp(0, seqlen - 1).view(1, 1, 1).expand(1, 1, hidden)
         h_last = self.norm(x.gather(1, last_idx))
         return h_last
 
@@ -240,35 +294,77 @@ class MiniCPMTtsTalker(nn.Module):
         sin: Tensor,
         kv_k: Tensor,
         kv_v: Tensor,
+        *,
+        slots: Tensor | None = None,
+        slot_active: Tensor | None = None,
+        slot_row_idx: Tensor | None = None,
+        active: Tensor | None = None,
     ) -> Tensor:
-        """Run one [1, 1, H] decode step at position `pos` ([1] int64) and return normalized [1, 1, H]."""
+        """Run one batched `[B, 1, H]` decode step across `B` rows against per-slot `kv_k` and `kv_v`."""
+        bsz = x.shape[0]
         n_heads = self.cfg.num_attention_heads
         n_kv = self.cfg.num_key_value_heads
         head_dim = self.cfg.head_dim
+        rec_slots = kv_k.shape[1]
         max_ctx = kv_k.shape[3]
-        pos_clamped = pos.clamp(0, max_ctx - 1)
-        c_step = cos.index_select(0, pos_clamped).view(1, 1, 1, head_dim)
-        s_step = sin.index_select(0, pos_clamped).view(1, 1, 1, head_dim)
-        valid_mask = (torch.arange(max_ctx, device=x.device) <= pos_clamped).view(1, 1, 1, max_ctx)
+
+        if slots is None:
+            s_ids = torch.arange(bsz, device=x.device, dtype=torch.int64).clamp(max=rec_slots - 1)
+        else:
+            s_ids = slots.view(bsz).long().clamp(0, rec_slots - 1)
+
+        if pos.numel() == bsz:
+            pos_b = pos.view(bsz).long().clamp(0, max_ctx - 1)
+        else:
+            pos_b = pos.index_select(0, s_ids).long().clamp(0, max_ctx - 1)
+
+        eff_act = torch.ones((bsz,), device=x.device, dtype=torch.bool) if active is None else active.view(bsz).bool()
+        slot_ids_all = torch.arange(rec_slots, device=x.device, dtype=torch.int64)
+        match_bs = eff_act.unsqueeze(1) & (s_ids.unsqueeze(1) == slot_ids_all.unsqueeze(0))
+        eff_slot_active = (
+            match_bs.any(dim=0)
+            if slot_active is None
+            else (slot_active.view(rec_slots).bool() & match_bs.any(dim=0))
+        )
+        eff_slot_row_idx = (
+            match_bs.to(torch.int64).argmax(dim=0)
+            if slot_row_idx is None
+            else slot_row_idx.view(rec_slots).long()
+        )
+        slot_pos = pos_b.index_select(0, eff_slot_row_idx)
+        sp_idx = slot_pos.view(rec_slots, 1, 1, 1).expand(rec_slots, n_kv, 1, head_dim)
+        m4 = eff_slot_active.view(rec_slots, 1, 1, 1)
+
+        c_step = cos.index_select(0, pos_b).view(bsz, 1, 1, head_dim)
+        s_step = sin.index_select(0, pos_b).view(bsz, 1, 1, head_dim)
+        valid_mask = (torch.arange(max_ctx, device=x.device).unsqueeze(0) <= pos_b.unsqueeze(1)).view(
+            bsz, 1, 1, max_ctx
+        )
         scale = head_dim ** (-0.5)
 
         for i, layer in enumerate(self.layers):
             xn = layer.input_layernorm(x)
-            q = layer.self_attn.q_proj(xn).view(1, 1, n_heads, head_dim).transpose(1, 2)
-            k = layer.self_attn.k_proj(xn).view(1, 1, n_kv, head_dim).transpose(1, 2)
-            v = layer.self_attn.v_proj(xn).view(1, 1, n_kv, head_dim).transpose(1, 2)
+            q = layer.self_attn.q_proj(xn).view(bsz, 1, n_heads, head_dim).transpose(1, 2)
+            k = layer.self_attn.k_proj(xn).view(bsz, 1, n_kv, head_dim).transpose(1, 2)
+            v = layer.self_attn.v_proj(xn).view(bsz, 1, n_kv, head_dim).transpose(1, 2)
             q, k = apply_llama_rope(q, k, c_step, s_step)
-            kv_k[i, 0].index_copy_(1, pos_clamped, k[0])
-            kv_v[i, 0].index_copy_(1, pos_clamped, v[0])
-            k_all = kv_k[i]
-            v_all = kv_v[i]
+
+            k_for_slot = k.index_select(0, eff_slot_row_idx)
+            v_for_slot = v.index_select(0, eff_slot_row_idx)
+            old_k = kv_k[i].gather(2, sp_idx)
+            old_v = kv_v[i].gather(2, sp_idx)
+            kv_k[i].scatter_(2, sp_idx, torch.where(m4, k_for_slot, old_k))
+            kv_v[i].scatter_(2, sp_idx, torch.where(m4, v_for_slot, old_v))
+
+            k_all = kv_k[i].index_select(0, s_ids)
+            v_all = kv_v[i].index_select(0, s_ids)
             if n_kv != n_heads:
                 rep = n_heads // n_kv
                 k_all = k_all.repeat_interleave(rep, dim=1)
                 v_all = v_all.repeat_interleave(rep, dim=1)
             scores = (torch.matmul(q, k_all.transpose(-2, -1)).float() * scale).masked_fill(~valid_mask, -1e9)
             probs = torch.softmax(scores, dim=-1).to(v_all.dtype)
-            attn_out = torch.matmul(probs, v_all).transpose(1, 2).contiguous().view(1, 1, n_heads * head_dim)
+            attn_out = torch.matmul(probs, v_all).transpose(1, 2).contiguous().view(bsz, 1, n_heads * head_dim)
             x = x + layer.self_attn.o_proj(attn_out)
             x = x + layer.mlp(layer.post_attention_layernorm(x))
         return self.norm(x)

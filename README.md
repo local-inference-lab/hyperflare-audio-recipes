@@ -5,6 +5,13 @@
 Audio and speech model recipes and preparation components for
 [Hyperflare](https://github.com/NVIDIA/hyperflare-inference) (Flare / Helios).
 
+## Registered recipes
+
+| Alias | Checkpoint | Output geometry | Notes |
+| --- | --- | --- | --- |
+| `minicpm-o-5.5-speech` | `openbmb/MiniCPM-o-5_5` (`b2edea78`) | `24,000 Hz` mono `AUDIO_PCM_F32` (`15,360` samples / `320 ms` 8-token chunk per decode step) | Multi-stream (`--max-concurrency` default `4`, up to `8`) 20-layer Llama Talker + Conformer/DiT Causal Flow Matching + Causal HiFT 24 kHz zero-shot voice-cloning TTS (`en`, `zh`) with 8 GPU `AUDIO_ENCODE` voice slots, a built-in default reference voice, and optional `--default-voice-wav`. |
+| `qwen3-tts-0.6b-base` | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` (`5d839924`) | `24,000 Hz` mono `AUDIO_PCM_F32` (`1,920` samples / `80 ms` per decode step) | Autoregressive 12.5 Hz 16-codebook speech synthesis with GPU `AUDIO_ENCODE` zero-shot speaker conditioning. |
+
 ## Repository layout
 
 - `hyperflare_audio_recipes/recipes/` — audio/speech model recipes registered
@@ -22,7 +29,8 @@ Install dependencies and export a runtime core:
 
 ```sh
 uv sync --extra test
-.venv/bin/ignition-audio export RECIPE --gpus 0
+.venv/bin/ignition-audio export minicpm-o-5.5-speech --gpus 0
+.venv/bin/ignition-audio export minicpm-o-5.5-speech --max-concurrency 8 --gpus 0
 ```
 
 Serve the exported core with the native `flare` binary from

@@ -110,20 +110,21 @@ class FlowPromptState:
 
 @dataclass
 class FlowStreamState:
-    """Per-utterance rolling Conformer + DiT streaming caches (right-aligned history tails)."""
+    """Per-slot rolling Conformer + DiT streaming caches (`S` physical request slots, right-aligned history tails)."""
 
-    lookahead_conv: Tensor  # [1, 512, 2]
-    upsample_conv: Tensor  # [1, 512, 4]
-    tail_kv1: Tensor  # [6, 1, 8, TAIL_HISTORY_TOKENS, 128]
-    tail_kv2: Tensor  # [4, 1, 8, TAIL_HISTORY_MELS, 128]
-    tail_len1: Tensor  # [1] int64 (0..50)
-    dit_conv: Tensor  # [10, 16, 2, 1024, 2]
-    tail_dit_kv: Tensor  # [10, 16, 2, 8, TAIL_HISTORY_MELS, 128]
-    tail_len2: Tensor  # [1] int64 (0..100)
+    lookahead_conv: Tensor  # [S, 512, 2]
+    upsample_conv: Tensor  # [S, 512, 4]
+    tail_kv1: Tensor  # [S, 6, 1, 8, TAIL_HISTORY_TOKENS, 128]
+    tail_kv2: Tensor  # [S, 4, 1, 8, TAIL_HISTORY_MELS, 128]
+    tail_len1: Tensor  # [S] int64 (0..50)
+    dit_conv: Tensor  # [S, 10, 16, 2, 1024, 2]
+    tail_dit_kv: Tensor  # [S, 10, 16, 2, 8, TAIL_HISTORY_MELS, 128]
+    tail_len2: Tensor  # [S] int64 (0..100)
 
     @classmethod
     def allocate(
         cls,
+        slots: int = 1,
         *,
         n_timesteps: int,
         enc_layers: int,
@@ -139,29 +140,72 @@ class FlowStreamState:
         enc_kv_dim = (enc_dim // enc_heads) * 2
         dit_kv_dim = (dit_dim // dit_heads) * 2
         return cls(
-            lookahead_conv=torch.zeros((1, enc_dim, 2), device=device, dtype=dtype),
-            upsample_conv=torch.zeros((1, enc_dim, 4), device=device, dtype=dtype),
-            tail_kv1=torch.zeros((enc_layers, 1, enc_heads, TAIL_HISTORY_TOKENS, enc_kv_dim), device=device, dtype=dtype),
-            tail_kv2=torch.zeros((up_layers, 1, enc_heads, TAIL_HISTORY_MELS, enc_kv_dim), device=device, dtype=dtype),
-            tail_len1=torch.zeros((1,), device=device, dtype=torch.long),
-            dit_conv=torch.zeros((n_timesteps, dit_depth, 2, dit_dim * 2, 2), device=device, dtype=dtype),
+            lookahead_conv=torch.zeros((slots, enc_dim, 2), device=device, dtype=dtype),
+            upsample_conv=torch.zeros((slots, enc_dim, 4), device=device, dtype=dtype),
+            tail_kv1=torch.zeros(
+                (slots, enc_layers, 1, enc_heads, TAIL_HISTORY_TOKENS, enc_kv_dim), device=device, dtype=dtype
+            ),
+            tail_kv2=torch.zeros(
+                (slots, up_layers, 1, enc_heads, TAIL_HISTORY_MELS, enc_kv_dim), device=device, dtype=dtype
+            ),
+            tail_len1=torch.zeros((slots,), device=device, dtype=torch.long),
+            dit_conv=torch.zeros((slots, n_timesteps, dit_depth, 2, dit_dim * 2, 2), device=device, dtype=dtype),
             tail_dit_kv=torch.zeros(
-                (n_timesteps, dit_depth, 2, dit_heads, TAIL_HISTORY_MELS, dit_kv_dim),
+                (slots, n_timesteps, dit_depth, 2, dit_heads, TAIL_HISTORY_MELS, dit_kv_dim),
                 device=device,
                 dtype=dtype,
             ),
-            tail_len2=torch.zeros((1,), device=device, dtype=torch.long),
+            tail_len2=torch.zeros((slots,), device=device, dtype=torch.long),
         )
 
-    def reset_from_prompt(self, prompt: FlowPromptState, slot: Tensor) -> None:
-        self.lookahead_conv.copy_(prompt.init_lookahead_conv.index_select(0, slot))
-        self.upsample_conv.copy_(prompt.init_upsample_conv.index_select(0, slot))
-        self.dit_conv.copy_(prompt.init_dit_conv.index_select(0, slot)[0])
-        self.tail_kv1.zero_()
-        self.tail_kv2.zero_()
-        self.tail_dit_kv.zero_()
-        self.tail_len1.zero_()
-        self.tail_len2.zero_()
+    def reset_slots(self, reset_mask: Tensor) -> None:
+        """Zero rolling Conformer + DiT caches only for physical slots marked in boolean `reset_mask` `[S]`."""
+        s = reset_mask.shape[0]
+        self.lookahead_conv.masked_fill_(reset_mask.view(s, 1, 1), 0)
+        self.upsample_conv.masked_fill_(reset_mask.view(s, 1, 1), 0)
+        self.tail_kv1.masked_fill_(reset_mask.view(s, 1, 1, 1, 1, 1), 0)
+        self.tail_kv2.masked_fill_(reset_mask.view(s, 1, 1, 1, 1, 1), 0)
+        self.tail_len1.masked_fill_(reset_mask, 0)
+        self.dit_conv.masked_fill_(reset_mask.view(s, 1, 1, 1, 1, 1), 0)
+        self.tail_dit_kv.masked_fill_(reset_mask.view(s, 1, 1, 1, 1, 1, 1), 0)
+        self.tail_len2.masked_fill_(reset_mask, 0)
+
+    def reset_from_prompt(
+        self,
+        prompt: FlowPromptState,
+        slot: Tensor,
+        *,
+        req_slot: Tensor | None = None,
+        active: Tensor | None = None,
+    ) -> None:
+        """Initialize `req_slot` from `prompt[slot]` when `active` is true, leaving all other slots unchanged."""
+        dev = self.tail_len1.device
+        s_idx = torch.zeros((1,), device=dev, dtype=torch.int64) if req_slot is None else req_slot.view(1).long()
+        act = torch.ones((1,), device=dev, dtype=torch.bool) if active is None else active.view(1).bool()
+
+        init_la = prompt.init_lookahead_conv.index_select(0, slot)
+        init_up = prompt.init_upsample_conv.index_select(0, slot)
+        init_dit = prompt.init_dit_conv.index_select(0, slot)
+
+        cur_la = self.lookahead_conv.index_select(0, s_idx)
+        cur_up = self.upsample_conv.index_select(0, s_idx)
+        cur_dit = self.dit_conv.index_select(0, s_idx)
+        cur_kv1 = self.tail_kv1.index_select(0, s_idx)
+        cur_kv2 = self.tail_kv2.index_select(0, s_idx)
+        cur_dit_kv = self.tail_dit_kv.index_select(0, s_idx)
+        cur_l1 = self.tail_len1.index_select(0, s_idx)
+        cur_l2 = self.tail_len2.index_select(0, s_idx)
+
+        self.lookahead_conv.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), init_la, cur_la))
+        self.upsample_conv.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), init_up, cur_up))
+        self.dit_conv.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1, 1, 1, 1), init_dit, cur_dit))
+        self.tail_kv1.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1, 1, 1, 1), torch.zeros_like(cur_kv1), cur_kv1))
+        self.tail_kv2.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1, 1, 1, 1), torch.zeros_like(cur_kv2), cur_kv2))
+        self.tail_dit_kv.index_copy_(
+            0, s_idx, torch.where(act.view(1, 1, 1, 1, 1, 1, 1), torch.zeros_like(cur_dit_kv), cur_dit_kv)
+        )
+        self.tail_len1.index_copy_(0, s_idx, torch.where(act, torch.zeros_like(cur_l1), cur_l1))
+        self.tail_len2.index_copy_(0, s_idx, torch.where(act, torch.zeros_like(cur_l2), cur_l2))
 
 
 class EspnetRelPositionalEncoding(nn.Module):
@@ -659,18 +703,29 @@ class CausalMaskedDiffWithXvec(nn.Module):
         spk_emb: Tensor,
         prompt_state: FlowPromptState,
         slot: Tensor,
+        *,
+        active: Tensor | None = None,
     ) -> None:
         """Populate `prompt_state[slot]` from static `[1, 375]` prompt tokens and `[1, 750, 80]` prompt mel."""
         dtype = self.input_embedding.weight.dtype
         device = prompt_tokens.device
+        act = None if active is None else active.view(1).bool()
         p_len = prompt_token_len.long().clamp(1, MAX_PROMPT_TOKENS)  # [1]
         p_mel_len = p_len * self.up_rate  # [1]
 
-        prompt_state.prompt_tokens.index_copy_(0, slot, prompt_tokens[:, :MAX_PROMPT_TOKENS])
-        prompt_state.prompt_token_len.index_copy_(0, slot, p_len)
+        def _commit_prompt_field(target: Tensor, value: Tensor) -> None:
+            if act is None:
+                target.index_copy_(0, slot, value)
+            else:
+                cur = target.index_select(0, slot)
+                mask_nd = act.view(1, *([1] * (target.ndim - 1)))
+                target.index_copy_(0, slot, torch.where(mask_nd, value, cur))
+
+        _commit_prompt_field(prompt_state.prompt_tokens, prompt_tokens[:, :MAX_PROMPT_TOKENS])
+        _commit_prompt_field(prompt_state.prompt_token_len, p_len)
         spk_norm = F.normalize(spk_emb.float(), dim=1).to(dtype)
         spk_proj = self.spk_embed_affine_layer(spk_norm)  # [1, 80]
-        prompt_state.spk_proj.index_copy_(0, slot, spk_proj)
+        _commit_prompt_field(prompt_state.spk_proj, spk_proj)
 
         # Build [1, MAX_PROMPT_TOKENS + 3] = [prompt_0..prompt_{P-1}, prompt_0, prompt_1, prompt_2, 0...]
         ext_idx = torch.arange(MAX_PROMPT_TOKENS + PRE_LOOKAHEAD_TOKENS, device=device)
@@ -685,7 +740,7 @@ class CausalMaskedDiffWithXvec(nn.Module):
 
         zero_c1 = torch.zeros((1, self.encoder.output_dim, 2), device=device, dtype=dtype)
         xs, new_c1 = self.encoder.pre_lookahead_layer.forward_static(xs, p_len, zero_c1)
-        prompt_state.init_lookahead_conv.index_copy_(0, slot, new_c1)
+        _commit_prompt_field(prompt_state.init_lookahead_conv, new_c1)
 
         pos1 = torch.arange(MAX_PROMPT_TOKENS, device=device)
         pe1 = self.encoder.embed.pos_enc.gather_2d(pos1, pos1)  # [375, 375, 512]
@@ -695,11 +750,11 @@ class CausalMaskedDiffWithXvec(nn.Module):
         for layer in self.encoder.encoders:
             xs, kv = layer.forward_prompt(xs, pe1, valid1_q, valid1_bool)
             kv1_list.append(kv[0])
-        prompt_state.prompt_kv1.index_copy_(0, slot, torch.stack(kv1_list, dim=0).unsqueeze(0))
+        _commit_prompt_field(prompt_state.prompt_kv1, torch.stack(kv1_list, dim=0).unsqueeze(0))
 
         zero_c2 = torch.zeros((1, self.encoder.output_dim, 4), device=device, dtype=dtype)
         xs, new_c2 = self.encoder.up_layer.forward_static(xs, p_len, zero_c2)
-        prompt_state.init_upsample_conv.index_copy_(0, slot, new_c2)
+        _commit_prompt_field(prompt_state.init_upsample_conv, new_c2)
 
         xs = self.encoder.up_embed.project(xs)
         pos2 = torch.arange(MAX_PROMPT_MELS, device=device)
@@ -710,7 +765,7 @@ class CausalMaskedDiffWithXvec(nn.Module):
         for layer in self.encoder.up_encoders:
             xs, kv = layer.forward_prompt(xs, pe2, valid2_q, valid2_bool)
             kv2_list.append(kv[0])
-        prompt_state.prompt_kv2.index_copy_(0, slot, torch.stack(kv2_list, dim=0).unsqueeze(0))
+        _commit_prompt_field(prompt_state.prompt_kv2, torch.stack(kv2_list, dim=0).unsqueeze(0))
 
         mu = (self.encoder_proj(self.encoder.after_norm(xs)) * valid2_q).transpose(1, 2).contiguous()  # [1, 80, 750]
         cond = (prompt_mel[:, :MAX_PROMPT_MELS].to(dtype) * valid2_q).transpose(1, 2).contiguous()
@@ -748,8 +803,8 @@ class CausalMaskedDiffWithXvec(nn.Module):
             step_cnn_list.append(torch.stack(blk_cnns, dim=0))
             step_kv_list.append(torch.stack(blk_kvs, dim=0))
 
-        prompt_state.init_dit_conv.index_copy_(0, slot, torch.stack(step_cnn_list, dim=0).unsqueeze(0))
-        prompt_state.prompt_dit_kv.index_copy_(0, slot, torch.stack(step_kv_list, dim=0).unsqueeze(0))
+        _commit_prompt_field(prompt_state.init_dit_conv, torch.stack(step_cnn_list, dim=0).unsqueeze(0))
+        _commit_prompt_field(prompt_state.prompt_dit_kv, torch.stack(step_kv_list, dim=0).unsqueeze(0))
 
     def forward_chunk_static(
         self,
@@ -759,10 +814,25 @@ class CausalMaskedDiffWithXvec(nn.Module):
         prompt_state: FlowPromptState,
         slot: Tensor,
         stream_state: FlowStreamState,
+        *,
+        req_slot: Tensor | None = None,
+        active: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Synthesize one static mel chunk `[1, 80, 24]` and return `(pred_mel, valid_out_mels [1])`."""
+        """Synthesize one static mel chunk `[1, C, 24]` for `req_slot` and return `(pred_mel, valid_out_mels [1])`."""
         dtype = self.input_embedding.weight.dtype
         device = chunk_tokens.device
+        s_idx = torch.zeros((1,), device=device, dtype=torch.int64) if req_slot is None else req_slot.view(1).long()
+        act = torch.ones((1,), device=device, dtype=torch.bool) if active is None else active.view(1).bool()
+
+        cur_la_conv = stream_state.lookahead_conv.index_select(0, s_idx)
+        cur_up_conv = stream_state.upsample_conv.index_select(0, s_idx)
+        cur_tail_kv1 = stream_state.tail_kv1.index_select(0, s_idx)[0]
+        cur_tail_kv2 = stream_state.tail_kv2.index_select(0, s_idx)[0]
+        tail_len1 = stream_state.tail_len1.index_select(0, s_idx)
+        cur_dit_conv = stream_state.dit_conv.index_select(0, s_idx)[0]
+        cur_tail_dit_kv = stream_state.tail_dit_kv.index_select(0, s_idx)[0]
+        tail_len2 = stream_state.tail_len2.index_select(0, s_idx)
+
         p_len = prompt_state.prompt_token_len.index_select(0, slot).view(1)
         p_mel_len = p_len * self.up_rate
         spk_proj = prompt_state.spk_proj.index_select(0, slot)  # [1, 80]
@@ -782,11 +852,9 @@ class CausalMaskedDiffWithXvec(nn.Module):
         in_mask = (in_idx < n_in).view(1, MAX_CHUNK_IN_TOKENS, 1).to(dtype)
         xs = xs * in_mask
 
-        xs, next_c1 = self.encoder.pre_lookahead_layer.forward_static(xs, c_tok, stream_state.lookahead_conv)
-        stream_state.lookahead_conv.copy_(next_c1)
+        xs, next_c1 = self.encoder.pre_lookahead_layer.forward_static(xs, c_tok, cur_la_conv)
 
         # Stage-1 Conformer relative positions & validity masks over [375 prompt | 50 tail | 12 new] = 437 keys
-        tail_len1 = stream_state.tail_len1  # [1]
         q1_idx = torch.arange(MAX_CHUNK_OUT_TOKENS, device=device)
         q1_pos = p_len + tail_len1 + q1_idx  # [12]
         p1_idx = torch.arange(MAX_PROMPT_TOKENS, device=device)
@@ -809,24 +877,22 @@ class CausalMaskedDiffWithXvec(nn.Module):
             xs, nkv = layer.forward_chunk(
                 xs,
                 p_kv1[idx : idx + 1],
-                stream_state.tail_kv1[idx],
+                cur_tail_kv1[idx],
                 pe1,
                 valid_q1,
                 valid_k1,
             )
             new_kv1_list.append(nkv)
         new_kv1 = torch.stack(new_kv1_list, dim=0)  # [6, 1, 8, 12, 128]
-        comb_kv1 = torch.cat([stream_state.tail_kv1, new_kv1], dim=3)
-        g_kv1 = (t1_idx.view(1, 1, 1, TAIL_HISTORY_TOKENS, 1) + c_tok.view(1, 1, 1, 1, 1)).expand_as(stream_state.tail_kv1)
-        stream_state.tail_kv1.copy_(comb_kv1.gather(3, g_kv1))
-        stream_state.tail_len1.copy_((tail_len1 + c_tok).clamp(max=TAIL_HISTORY_TOKENS))
+        comb_kv1 = torch.cat([cur_tail_kv1, new_kv1], dim=3)
+        g_kv1 = (t1_idx.view(1, 1, 1, TAIL_HISTORY_TOKENS, 1) + c_tok.view(1, 1, 1, 1, 1)).expand_as(cur_tail_kv1)
+        next_tail_kv1 = comb_kv1.gather(3, g_kv1)
+        next_tail_len1 = (tail_len1 + c_tok).clamp(max=TAIL_HISTORY_TOKENS)
 
         # Upsample 2x + Stage-2 Conformer over [750 prompt | 100 tail | 24 new] = 874 keys
-        xs, next_c2 = self.encoder.up_layer.forward_static(xs, c_tok, stream_state.upsample_conv)
-        stream_state.upsample_conv.copy_(next_c2)
+        xs, next_c2 = self.encoder.up_layer.forward_static(xs, c_tok, cur_up_conv)
         xs = self.encoder.up_embed.project(xs)
 
-        tail_len2 = stream_state.tail_len2  # [1]
         q2_idx = torch.arange(MAX_CHUNK_OUT_MELS, device=device)
         q2_pos = p_mel_len + tail_len2 + q2_idx
         p2_idx = torch.arange(MAX_PROMPT_MELS, device=device)
@@ -849,16 +915,16 @@ class CausalMaskedDiffWithXvec(nn.Module):
             xs, nkv = layer.forward_chunk(
                 xs,
                 p_kv2[idx : idx + 1],
-                stream_state.tail_kv2[idx],
+                cur_tail_kv2[idx],
                 pe2,
                 valid_q2,
                 valid_k2,
             )
             new_kv2_list.append(nkv)
         new_kv2 = torch.stack(new_kv2_list, dim=0)  # [4, 1, 8, 24, 128]
-        comb_kv2 = torch.cat([stream_state.tail_kv2, new_kv2], dim=3)
-        g_kv2 = (t2_idx.view(1, 1, 1, TAIL_HISTORY_MELS, 1) + c_mel.view(1, 1, 1, 1, 1)).expand_as(stream_state.tail_kv2)
-        stream_state.tail_kv2.copy_(comb_kv2.gather(3, g_kv2))
+        comb_kv2 = torch.cat([cur_tail_kv2, new_kv2], dim=3)
+        g_kv2 = (t2_idx.view(1, 1, 1, TAIL_HISTORY_MELS, 1) + c_mel.view(1, 1, 1, 1, 1)).expand_as(cur_tail_kv2)
+        next_tail_kv2 = comb_kv2.gather(3, g_kv2)
 
         mu = (self.encoder_proj(self.encoder.after_norm(xs)) * valid_q2).transpose(1, 2).contiguous()  # [1, 80, 24]
 
@@ -889,14 +955,14 @@ class CausalMaskedDiffWithXvec(nn.Module):
             blk_cnns = []
             blk_kvs = []
             for b_idx, blk in enumerate(est.blocks):
-                hist_kv = torch.cat([p_dit_kv[step, b_idx], stream_state.tail_dit_kv[step, b_idx]], dim=2)
+                hist_kv = torch.cat([p_dit_kv[step, b_idx], cur_tail_dit_kv[step, b_idx]], dim=2)
                 h, b_cnn, b_kv = blk.forward_static(
                     h,
                     t_emb,
                     c_mel,
                     dit_valid_q,
                     dit_valid_k,
-                    stream_state.dit_conv[step, b_idx],
+                    cur_dit_conv[step, b_idx],
                     hist_kv,
                 )
                 blk_cnns.append(b_cnn)
@@ -908,13 +974,40 @@ class CausalMaskedDiffWithXvec(nn.Module):
             next_dit_cnns.append(torch.stack(blk_cnns, dim=0))
             next_dit_kvs.append(torch.stack(blk_kvs, dim=0))
 
-        stream_state.dit_conv.copy_(torch.stack(next_dit_cnns, dim=0))
+        next_dit_conv = torch.stack(next_dit_cnns, dim=0)
         new_dit_kv = torch.stack(next_dit_kvs, dim=0)  # [10, 16, 2, 8, 24, 128]
-        comb_dit_kv = torch.cat([stream_state.tail_dit_kv, new_dit_kv], dim=4)
+        comb_dit_kv = torch.cat([cur_tail_dit_kv, new_dit_kv], dim=4)
         g_dit = (t2_idx.view(1, 1, 1, 1, TAIL_HISTORY_MELS, 1) + c_mel.view(1, 1, 1, 1, 1, 1)).expand_as(
-            stream_state.tail_dit_kv
+            cur_tail_dit_kv
         )
-        stream_state.tail_dit_kv.copy_(comb_dit_kv.gather(4, g_dit))
-        stream_state.tail_len2.copy_((tail_len2 + c_mel).clamp(max=TAIL_HISTORY_MELS))
+        next_tail_dit_kv = comb_dit_kv.gather(4, g_dit)
+        next_tail_len2 = (tail_len2 + c_mel).clamp(max=TAIL_HISTORY_MELS)
 
-        return x.float(), c_mel
+        stream_state.lookahead_conv.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), next_c1, cur_la_conv))
+        stream_state.upsample_conv.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), next_c2, cur_up_conv))
+        stream_state.tail_kv1.index_copy_(
+            0,
+            s_idx,
+            torch.where(act.view(1, 1, 1, 1, 1, 1), next_tail_kv1.unsqueeze(0), cur_tail_kv1.unsqueeze(0)),
+        )
+        stream_state.tail_kv2.index_copy_(
+            0,
+            s_idx,
+            torch.where(act.view(1, 1, 1, 1, 1, 1), next_tail_kv2.unsqueeze(0), cur_tail_kv2.unsqueeze(0)),
+        )
+        stream_state.tail_len1.index_copy_(0, s_idx, torch.where(act, next_tail_len1, tail_len1))
+        stream_state.dit_conv.index_copy_(
+            0,
+            s_idx,
+            torch.where(act.view(1, 1, 1, 1, 1, 1), next_dit_conv.unsqueeze(0), cur_dit_conv.unsqueeze(0)),
+        )
+        stream_state.tail_dit_kv.index_copy_(
+            0,
+            s_idx,
+            torch.where(act.view(1, 1, 1, 1, 1, 1, 1), next_tail_dit_kv.unsqueeze(0), cur_tail_dit_kv.unsqueeze(0)),
+        )
+        stream_state.tail_len2.index_copy_(0, s_idx, torch.where(act, next_tail_len2, tail_len2))
+
+        out_mel = torch.where(act.view(1, 1, 1), x.float(), torch.zeros_like(x, dtype=torch.float32))
+        out_c_mel = torch.where(act, c_mel, torch.zeros_like(c_mel))
+        return out_mel, out_c_mel

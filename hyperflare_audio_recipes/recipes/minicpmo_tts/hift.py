@@ -187,24 +187,31 @@ class _SourceModuleHnNSF(nn.Module):
 
 @dataclass
 class VocoderStreamState:
-    """Static ring buffers and GPU frame cursors for `StaticBoundedVocoder`."""
+    """Per-slot static ring buffers and GPU frame cursors (`S` physical request slots) for `CausalHiFTGenerator`."""
 
-    mel_ring: Tensor  # [1, 80, MEL_RING_FRAMES] float32
-    src_ring: Tensor  # [1, 1, SRC_RING_FRAMES * HOP_SAMPLES] float32
-    phase: Tensor  # [1, 1, 9] float64
-    received: Tensor  # [1] int64
-    source_end: Tensor  # [1] int64
-    emitted: Tensor  # [1] int64
+    mel_ring: Tensor  # [S, 80, MEL_RING_FRAMES] float32
+    src_ring: Tensor  # [S, 1, SRC_RING_FRAMES * HOP_SAMPLES] float32
+    phase: Tensor  # [S, 1, 9] float64
+    received: Tensor  # [S] int64
+    source_end: Tensor  # [S] int64
+    emitted: Tensor  # [S] int64
 
     @classmethod
-    def allocate(cls, n_harmonics: int, device: torch.device) -> VocoderStreamState:
+    def allocate(
+        cls,
+        n_harmonics: int,
+        device: torch.device,
+        *,
+        slots: int = 1,
+        in_channels: int = 80,
+    ) -> VocoderStreamState:
         return cls(
-            mel_ring=torch.zeros((1, 80, MEL_RING_FRAMES), device=device, dtype=torch.float32),
-            src_ring=torch.zeros((1, 1, SRC_RING_FRAMES * HOP_SAMPLES), device=device, dtype=torch.float32),
-            phase=torch.zeros((1, 1, n_harmonics + 1), device=device, dtype=torch.float64),
-            received=torch.zeros((1,), device=device, dtype=torch.long),
-            source_end=torch.zeros((1,), device=device, dtype=torch.long),
-            emitted=torch.zeros((1,), device=device, dtype=torch.long),
+            mel_ring=torch.zeros((slots, in_channels, MEL_RING_FRAMES), device=device, dtype=torch.float32),
+            src_ring=torch.zeros((slots, 1, SRC_RING_FRAMES * HOP_SAMPLES), device=device, dtype=torch.float32),
+            phase=torch.zeros((slots, 1, n_harmonics + 1), device=device, dtype=torch.float64),
+            received=torch.zeros((slots,), device=device, dtype=torch.long),
+            source_end=torch.zeros((slots,), device=device, dtype=torch.long),
+            emitted=torch.zeros((slots,), device=device, dtype=torch.long),
         )
 
     def reset(self) -> None:
@@ -214,6 +221,34 @@ class VocoderStreamState:
         self.received.zero_()
         self.source_end.zero_()
         self.emitted.zero_()
+
+    def reset_slots(self, reset_mask: Tensor) -> None:
+        """Zero vocoder ring buffers and cursors only for physical slots marked in boolean `reset_mask` `[S]`."""
+        s = reset_mask.shape[0]
+        self.mel_ring.masked_fill_(reset_mask.view(s, 1, 1), 0.0)
+        self.src_ring.masked_fill_(reset_mask.view(s, 1, 1), 0.0)
+        self.phase.masked_fill_(reset_mask.view(s, 1, 1), 0.0)
+        self.received.masked_fill_(reset_mask, 0)
+        self.source_end.masked_fill_(reset_mask, 0)
+        self.emitted.masked_fill_(reset_mask, 0)
+
+    def reset_slot(self, req_slot: Tensor, *, active: Tensor | None = None) -> None:
+        """Zero vocoder ring buffers and cursors for `req_slot` when `active` is true."""
+        dev = self.received.device
+        s_idx = req_slot.view(1).long()
+        act = torch.ones((1,), device=dev, dtype=torch.bool) if active is None else active.view(1).bool()
+        cur_mel = self.mel_ring.index_select(0, s_idx)
+        cur_src = self.src_ring.index_select(0, s_idx)
+        cur_ph = self.phase.index_select(0, s_idx)
+        cur_rec = self.received.index_select(0, s_idx)
+        cur_se = self.source_end.index_select(0, s_idx)
+        cur_em = self.emitted.index_select(0, s_idx)
+        self.mel_ring.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), torch.zeros_like(cur_mel), cur_mel))
+        self.src_ring.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), torch.zeros_like(cur_src), cur_src))
+        self.phase.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), torch.zeros_like(cur_ph), cur_ph))
+        self.received.index_copy_(0, s_idx, torch.where(act, torch.zeros_like(cur_rec), cur_rec))
+        self.source_end.index_copy_(0, s_idx, torch.where(act, torch.zeros_like(cur_se), cur_se))
+        self.emitted.index_copy_(0, s_idx, torch.where(act, torch.zeros_like(cur_em), cur_em))
 
 
 class CausalHiFTGenerator(nn.Module):
@@ -383,47 +418,64 @@ class CausalHiFTGenerator(nn.Module):
         n_new_mels: Tensor,
         is_final: Tensor,
         state: VocoderStreamState,
+        *,
+        req_slot: Tensor | None = None,
+        active: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Consume up to 24 fresh mel frames and emit `[1, 1, 15360]` PCM + `out_samples` (`[1]` int64)."""
+        """Consume up to 24 fresh mel frames for `req_slot` and emit `[1, 1, 15360]` PCM + `out_samples` (`[1]` int64)."""
         device = new_mel_24.device
+        s_idx = torch.zeros((1,), device=device, dtype=torch.int64) if req_slot is None else req_slot.view(1).long()
+        act = torch.ones((1,), device=device, dtype=torch.bool) if active is None else active.view(1).bool()
+
+        cur_mel_ring = state.mel_ring.index_select(0, s_idx)
+        cur_src_ring = state.src_ring.index_select(0, s_idx)
+        cur_phase = state.phase.index_select(0, s_idx)
+        cur_received = state.received.index_select(0, s_idx)
+        cur_source_end = state.source_end.index_select(0, s_idx)
+        cur_emitted = state.emitted.index_select(0, s_idx)
+
         n_new = n_new_mels.long().clamp(0, MAX_NEW_MELS)
         final_flag = is_final > 0
 
-        # 1. Shift `n_new` valid mel frames into right-aligned `state.mel_ring` [1, 80, 72]
+        # 1. Shift `n_new` valid mel frames into right-aligned `mel_ring` [1, C, 72]
         idx_new = torch.arange(MAX_NEW_MELS, device=device).view(1, 1, MAX_NEW_MELS)
-        clean_new = torch.where(idx_new < n_new.view(1, 1, 1), new_mel_24.float(), torch.zeros_like(new_mel_24, dtype=torch.float32))
-        comb_mel = torch.cat([state.mel_ring, clean_new], dim=2)
-        gather_mel = (torch.arange(MEL_RING_FRAMES, device=device).view(1, 1, MEL_RING_FRAMES) + n_new.view(1, 1, 1)).expand(
-            1, self.in_channels, MEL_RING_FRAMES
+        clean_new = torch.where(
+            idx_new < n_new.view(1, 1, 1),
+            new_mel_24.float(),
+            torch.zeros_like(new_mel_24, dtype=torch.float32),
         )
-        state.mel_ring.copy_(comb_mel.gather(2, gather_mel))
-        state.received.add_(n_new)
-        mel_ext = F.pad(state.mel_ring, (0, 16))  # [1, 80, 88]; indices >= 72 are 0.0
+        comb_mel = torch.cat([cur_mel_ring, clean_new], dim=2)
+        gather_mel = (
+            torch.arange(MEL_RING_FRAMES, device=device).view(1, 1, MEL_RING_FRAMES) + n_new.view(1, 1, 1)
+        ).expand(1, self.in_channels, MEL_RING_FRAMES)
+        next_mel_ring = comb_mel.gather(2, gather_mel)
+        next_received = cur_received + n_new
+        mel_ext = F.pad(next_mel_ring, (0, 16))  # [1, C, 88]; indices >= 72 are 0.0
 
         # 2. Float64 F0 + harmonic excitation on static 39 -> 28 window starting at `start_f0`
-        f0_hold = torch.where(final_flag, torch.zeros_like(state.received), torch.full_like(state.received, 3))
-        avail_src = (state.received - f0_hold).clamp(min=0)
-        n_src = (avail_src - state.source_end).clamp(min=0, max=MAX_SRC_MELS)
+        f0_hold = torch.where(final_flag, torch.zeros_like(next_received), torch.full_like(next_received, 3))
+        avail_src = (next_received - f0_hold).clamp(min=0)
+        n_src = (avail_src - cur_source_end).clamp(min=0, max=MAX_SRC_MELS)
 
-        start_f0 = (state.source_end - 8).clamp(min=0)
+        start_f0 = (cur_source_end - 8).clamp(min=0)
         g_f0 = start_f0 + torch.arange(8 + MAX_SRC_MELS + 3, device=device)  # [39]
-        idx_f0 = (MEL_RING_FRAMES + g_f0 - state.received).clamp(0, MEL_RING_FRAMES + 15)
+        idx_f0 = (MEL_RING_FRAMES + g_f0 - next_received).clamp(0, MEL_RING_FRAMES + 15)
         f0_in = mel_ext.index_select(2, idx_f0).double()
         f0_all = self.f0_predictor.forward_window(f0_in).float()  # [1, 36]
-        f0_off = (state.source_end - start_f0) + torch.arange(MAX_SRC_MELS, device=device)
+        f0_off = (cur_source_end - start_f0) + torch.arange(MAX_SRC_MELS, device=device)
         f0_28 = f0_all.index_select(1, f0_off)  # [1, 28]
 
         harmonics = torch.arange(1, self.nb_harmonics + 2, device=device, dtype=torch.float32)
         inc = (f0_28[:, :, None] * harmonics / float(self.sampling_rate)).remainder(1.0)
         src_mask = torch.arange(MAX_SRC_MELS, device=device).view(1, MAX_SRC_MELS, 1) < n_src.view(1, 1, 1)
         inc_masked = torch.where(src_mask, inc, torch.zeros_like(inc))
-        cycles = inc_masked.double().cumsum(dim=1) * HOP_SAMPLES + state.phase
-        state.phase.copy_(cycles[:, -1:].remainder(1.0))
+        cycles = inc_masked.double().cumsum(dim=1) * HOP_SAMPLES + cur_phase
+        next_phase = cycles[:, -1:].remainder(1.0)
 
         sine = (cycles.remainder(1.0) * (2.0 * math.pi)).sin().float().repeat_interleave(HOP_SAMPLES, dim=1)
         voiced = (f0_28[:, :, None] > self.m_source.voiced_threshold).float().repeat_interleave(HOP_SAMPLES, dim=1)
         noise_amp = voiced * self.m_source.noise_std + (1.0 - voiced) * (self.m_source.sine_amp / 3.0)
-        pos = (state.source_end * HOP_SAMPLES + torch.arange(MAX_SRC_MELS * HOP_SAMPLES, device=device)).remainder(
+        pos = (cur_source_end * HOP_SAMPLES + torch.arange(MAX_SRC_MELS * HOP_SAMPLES, device=device)).remainder(
             self.m_source.noise_table.shape[1]
         )
         noise = self.m_source.noise_table.index_select(1, pos)
@@ -434,24 +486,24 @@ class CausalHiFTGenerator(nn.Module):
             n_src * HOP_SAMPLES
         ).view(1, 1, 1)
         clean_src = torch.where(src_sample_mask, new_src, torch.zeros_like(new_src))
-        comb_src = torch.cat([state.src_ring, clean_src], dim=2)
+        comb_src = torch.cat([cur_src_ring, clean_src], dim=2)
         gather_src = (torch.arange(SRC_RING_FRAMES * HOP_SAMPLES, device=device) + n_src * HOP_SAMPLES).view(1, 1, -1)
-        state.src_ring.copy_(comb_src.gather(2, gather_src))
-        state.source_end.add_(n_src)
+        next_src_ring = comb_src.gather(2, gather_src)
+        next_source_end = cur_source_end + n_src
 
         # 3. Static 68-frame HiFT decode starting at `start_dec = max(0, emitted - 31)`
-        dec_hold = torch.where(final_flag, torch.zeros_like(state.source_end), torch.full_like(state.source_end, 5))
-        avail_out = (state.source_end - dec_hold).clamp(min=0)
-        n_out = (avail_out - state.emitted).clamp(min=0, max=MAX_OUT_MELS)
+        dec_hold = torch.where(final_flag, torch.zeros_like(next_source_end), torch.full_like(next_source_end, 5))
+        avail_out = (next_source_end - dec_hold).clamp(min=0)
+        n_out = (avail_out - cur_emitted).clamp(min=0, max=MAX_OUT_MELS)
 
-        start_dec = (state.emitted - 31).clamp(min=0)
+        start_dec = (cur_emitted - 31).clamp(min=0)
         g_dec = start_dec + torch.arange(68, device=device)
-        idx_dec_mel = (MEL_RING_FRAMES + g_dec - state.received).clamp(0, MEL_RING_FRAMES + 15)
-        dec_mel = mel_ext.index_select(2, idx_dec_mel)  # [1, 80, 68]
+        idx_dec_mel = (MEL_RING_FRAMES + g_dec - next_received).clamp(0, MEL_RING_FRAMES + 15)
+        dec_mel = mel_ext.index_select(2, idx_dec_mel)  # [1, C, 68]
 
-        src_ext = F.pad(state.src_ring, (0, 36 * HOP_SAMPLES))
+        src_ext = F.pad(next_src_ring, (0, 36 * HOP_SAMPLES))
         g_src_samples = (start_dec * HOP_SAMPLES) + torch.arange(64 * HOP_SAMPLES, device=device)
-        idx_dec_src = (SRC_RING_FRAMES * HOP_SAMPLES + g_src_samples - state.source_end * HOP_SAMPLES).clamp(
+        idx_dec_src = (SRC_RING_FRAMES * HOP_SAMPLES + g_src_samples - next_source_end * HOP_SAMPLES).clamp(
             0, (SRC_RING_FRAMES + 36) * HOP_SAMPLES - 1
         )
         dec_src = src_ext.index_select(2, idx_dec_src)  # [1, 1, 64*480]
@@ -475,10 +527,22 @@ class CausalHiFTGenerator(nn.Module):
         ph = torch.sin(x[:, half_bins:, :])
         wav_64 = torch.clamp(self._istft_conv(mag, ph), -self.audio_limit, self.audio_limit)  # [1, 1, 64*480]
 
-        out_off = ((state.emitted - start_dec) * HOP_SAMPLES) + torch.arange(MAX_OUT_SAMPLES, device=device)
+        out_off = ((cur_emitted - start_dec) * HOP_SAMPLES) + torch.arange(MAX_OUT_SAMPLES, device=device)
         wav_32 = wav_64.index_select(2, out_off.clamp(max=64 * HOP_SAMPLES - 1))
         out_samples = n_out * HOP_SAMPLES
-        valid_out_mask = torch.arange(MAX_OUT_SAMPLES, device=device).view(1, 1, MAX_OUT_SAMPLES) < out_samples.view(1, 1, 1)
+        valid_out_mask = torch.arange(MAX_OUT_SAMPLES, device=device).view(1, 1, MAX_OUT_SAMPLES) < out_samples.view(
+            1, 1, 1
+        )
         wav_32 = torch.where(valid_out_mask, wav_32, torch.zeros_like(wav_32))
-        state.emitted.add_(n_out)
-        return wav_32, out_samples
+        next_emitted = cur_emitted + n_out
+
+        state.mel_ring.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), next_mel_ring, cur_mel_ring))
+        state.src_ring.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), next_src_ring, cur_src_ring))
+        state.phase.index_copy_(0, s_idx, torch.where(act.view(1, 1, 1), next_phase, cur_phase))
+        state.received.index_copy_(0, s_idx, torch.where(act, next_received, cur_received))
+        state.source_end.index_copy_(0, s_idx, torch.where(act, next_source_end, cur_source_end))
+        state.emitted.index_copy_(0, s_idx, torch.where(act, next_emitted, cur_emitted))
+
+        out_wav = torch.where(act.view(1, 1, 1), wav_32, torch.zeros_like(wav_32))
+        out_cnt = torch.where(act, out_samples, torch.zeros_like(out_samples))
+        return out_wav, out_cnt
