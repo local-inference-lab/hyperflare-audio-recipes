@@ -14,6 +14,7 @@ from typing import Any
 
 import b12x
 import torch
+from ignition.components.capacity import request_capacity
 from ignition.components.completion import CompletionOutputs
 from ignition.components.sampling import (
     AdmissionBuffers,
@@ -40,15 +41,18 @@ from .model import SAMPLES_PER_MEL_FRAME, PreparedKokoroModel
 from .recipe import (
     DEFAULT_FEATURE_SLOTS,
     DEFAULT_LANGUAGE,
+    DEFAULT_MAX_CONCURRENCY,
     DEFAULT_VOICE_INDEX,
     EOS_TOKEN_ID,
     LANGUAGE_DEFAULT_VOICE_INDICES,
     LANGUAGES,
+    MAX_CONCURRENCY_LIMIT,
     MAX_CONTEXT_TOKENS,
     MAX_MEL_FRAMES,
     MAX_MODEL_TOKENS,
     MAX_PHONEME_TOKENS,
     MAX_REF_AUDIO_SAMPLES,
+    MAX_TOTAL_WAVEFORM_SAMPLES,
     PAD_TOKEN_ID,
     PAGE_TOKENS,
     PREFILL_CHUNK_TOKENS,
@@ -81,21 +85,34 @@ class PreparationConfig(BasePreparationConfig):
     prefill_chunk: int = PREFILL_CHUNK_TOKENS
     max_context: int = MAX_CONTEXT_TOKENS
     max_mel_frames: int = MAX_MEL_FRAMES
-    max_active: int = 1
+    max_total_waveform_samples: int | None = None
+    max_active: int = DEFAULT_MAX_CONCURRENCY
     feature_slots: int = DEFAULT_FEATURE_SLOTS
     max_ref_audio_samples: int = MAX_REF_AUDIO_SAMPLES
     model_id: str = "hexgrad/Kokoro-82M"
     served_model_name: str = RECIPE.served_model_name
+
+    def resolved_total_waveform_samples(self) -> int:
+        if self.max_total_waveform_samples is not None:
+            return self.max_total_waveform_samples
+        if self.max_mel_frames == MAX_MEL_FRAMES:
+            return MAX_TOTAL_WAVEFORM_SAMPLES
+        return 2 * self.max_mel_frames * SAMPLES_PER_MEL_FRAME
 
     def __post_init__(self) -> None:
         if self.prefill_chunk <= 0 or self.max_context < PAGE_TOKENS or self.max_context % PAGE_TOKENS != 0:
             raise ValueError("max_context must be a positive multiple of PAGE_TOKENS and prefill_chunk positive")
         if self.prefill_chunk > self.max_context:
             raise ValueError("prefill_chunk must not exceed max_context")
-        if self.max_active != 1:
-            raise ValueError("Kokoro-82M preparation requires max_active == 1")
+        if type(self.max_active) is not int or not 1 <= self.max_active <= MAX_CONCURRENCY_LIMIT:
+            raise ValueError(f"Kokoro-82M preparation requires max_active in [1, {MAX_CONCURRENCY_LIMIT}]")
         if self.max_mel_frames < 16:
             raise ValueError("max_mel_frames must be at least 16")
+        if (
+            self.max_total_waveform_samples is not None
+            and self.max_total_waveform_samples < self.max_mel_frames * SAMPLES_PER_MEL_FRAME
+        ):
+            raise ValueError("max_total_waveform_samples must be at least max_mel_frames * SAMPLES_PER_MEL_FRAME")
         if self.feature_slots < 1:
             raise ValueError("feature_slots must be positive")
         if self.max_ref_audio_samples < 16:
@@ -135,11 +152,158 @@ def _session_identity(snap: Path, config: PreparationConfig) -> str:
         "prefill_chunk": config.prefill_chunk,
         "max_context": config.max_context,
         "max_mel_frames": config.max_mel_frames,
+        "max_total_waveform_samples": config.resolved_total_waveform_samples(),
         "max_active": config.max_active,
-        "feature_slots": config.feature_slots,
-        "contract": "kokoro_82m.v1",
+        "feature_slots": max(config.feature_slots, request_capacity(config.max_active)),
+        "contract": "kokoro_82m.v3",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def fold_prefill_phoneme_chunk(
+    *,
+    slot: torch.Tensor,
+    active: torch.Tensor,
+    do_sample: torch.Tensor,
+    token_ids: torch.Tensor,
+    query_length: torch.Tensor,
+    voice_idx: torch.Tensor,
+    speed_row: torch.Tensor,
+    seed_i64: torch.Tensor,
+    accum_phonemes: torch.Tensor,
+    accum_len: torch.Tensor,
+    waveform_cache: torch.Tensor,
+    total_audio_samples: torch.Tensor,
+    chunk_cursor: torch.Tensor,
+    synthesize_fn: Any,
+    prefill_chunk: int = PREFILL_CHUNK_TOKENS,
+    vocab: int = VOCAB_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold one `prefill_512` phoneme chunk into per-slot state without host synchronization.
+
+    When `active` is true, `accum_len[slot] > 0`, and `(accum_len[slot] + valid_chunk_count)`
+    exceeds `MAX_PHONEME_TOKENS` (`510`), synthesizes the staged `accum_phonemes[slot]`
+    (`<= 510` phonemes), scatter-appends its samples into `waveform_cache[slot]` starting at
+    `total_audio_samples[slot]` (clamped to `waveform_cache.shape[1]`), advances
+    `total_audio_samples[slot]`, and stages the incoming chunk's tokens in `accum_phonemes[slot]`.
+    On the terminal chunk (`do_sample`), synthesizes the remaining staged `accum_phonemes[slot]`,
+    appends its samples into `waveform_cache[slot]`, advances `total_audio_samples[slot]`, clears
+    `accum_phonemes[slot]` and `accum_len[slot]`, sets `chunk_cursor[slot] = 1`, and returns
+    `(waveform_cache[slot, :SAMPLES_PER_STEP], total_audio_samples[slot])`.
+    """
+    device = token_ids.device
+    max_total_samples = waveform_cache.shape[1]
+    cur_accum = accum_phonemes.index_select(0, slot)[0]
+    cur_accum_len = accum_len.index_select(0, slot)
+    prev_wav = waveform_cache.index_select(0, slot)
+    prev_tot = total_audio_samples.index_select(0, slot)
+    prev_cursor = chunk_cursor.index_select(0, slot)
+
+    # 1. Parallel zero-sync compaction of valid IPA tokens (filtering <pad>=0, <unk>=7, <eos>=8).
+    pos = torch.arange(prefill_chunk, device=device, dtype=torch.int64)
+    n_tok = query_length.long().clamp(1, prefill_chunk)
+    t_raw = token_ids.long().clamp(0, vocab - 1)
+    is_valid = (
+        active[0]
+        & (pos < n_tok)
+        & (t_raw > 0)
+        & (t_raw != UNK_TOKEN_ID)
+        & (t_raw != EOS_TOKEN_ID)
+    )
+    valid_chunk_count = is_valid.to(torch.int64).sum().view(1)
+    rank_in_chunk = torch.cumsum(is_valid.to(torch.int64), dim=0) - 1
+    j_idx = torch.arange(MAX_PHONEME_TOKENS, device=device, dtype=torch.int64).unsqueeze(1)
+
+    dest_append = cur_accum_len + rank_in_chunk
+    can_append = is_valid & (dest_append >= 0) & (dest_append < MAX_PHONEME_TOKENS)
+    match_append = can_append.unsqueeze(0) & (dest_append.unsqueeze(0) == j_idx)
+    appended_vals = (match_append.to(torch.int64) * t_raw.unsqueeze(0)).sum(dim=1)
+    appended_accum = torch.where(match_append.any(dim=1), appended_vals, cur_accum)
+    appended_len = (cur_accum_len + can_append.to(torch.int64).sum().view(1)).clamp(0, MAX_PHONEME_TOKENS)
+
+    can_fresh = is_valid & (rank_in_chunk >= 0) & (rank_in_chunk < MAX_PHONEME_TOKENS)
+    match_fresh = can_fresh.unsqueeze(0) & (rank_in_chunk.unsqueeze(0) == j_idx)
+    fresh_accum = (match_fresh.to(torch.int64) * t_raw.unsqueeze(0)).sum(dim=1)
+    fresh_len = can_fresh.to(torch.int64).sum().view(1).clamp(0, MAX_PHONEME_TOKENS)
+
+    m_idx = torch.arange(MAX_MODEL_TOKENS, device=device, dtype=torch.int64)
+    src_p_idx = (m_idx - 1).clamp(0, MAX_PHONEME_TOKENS - 1)
+    w_idx = torch.arange(max_total_samples, device=device, dtype=torch.int64)
+
+    def _build_padded_model_inputs(phonemes_1d: torch.Tensor, plen_1d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        eff_len = torch.where(plen_1d > 0, plen_1d, torch.ones_like(plen_1d)).clamp(1, MAX_PHONEME_TOKENS)
+        fallback_first = torch.where(
+            plen_1d > 0,
+            phonemes_1d[0:1],
+            torch.full((1,), _SPACE_TOKEN_ID, device=device, dtype=torch.int64),
+        )
+        eff_phonemes = torch.cat([fallback_first, phonemes_1d[1:]], dim=0)
+        gathered_p = eff_phonemes.index_select(0, src_p_idx)
+        in_body = (m_idx >= 1) & (m_idx <= eff_len)
+        padded_ids = torch.where(in_body, gathered_p, torch.zeros_like(gathered_p)).unsqueeze(0)
+        return padded_ids, eff_len + 2
+
+    def _scatter_append_waveform(
+        cache_row: torch.Tensor,
+        cur_total: torch.Tensor,
+        seg_wav: torch.Tensor,
+        seg_samples: torch.Tensor,
+        commit: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        seg_cap = seg_wav.shape[1]
+        rem_cap = (max_total_samples - cur_total).clamp(min=0)
+        add_n = torch.minimum(seg_samples.clamp(0, seg_cap), rem_cap)
+        rel = w_idx - cur_total
+        in_seg = commit[0] & (rel >= 0) & (rel < add_n)
+        gathered_seg = seg_wav.index_select(1, rel.clamp(0, seg_cap - 1))
+        next_row = torch.where(in_seg.unsqueeze(0), gathered_seg, cache_row)
+        next_tot = torch.where(commit, cur_total + add_n, cur_total)
+        return next_row, next_tot
+
+    # 2. Synthesize staged prefix when adding the incoming chunk exceeds MAX_PHONEME_TOKENS (510).
+    do_flush = active & (cur_accum_len > 0) & ((cur_accum_len + valid_chunk_count) > MAX_PHONEME_TOKENS)
+    flush_ids, flush_tok_len = _build_padded_model_inputs(cur_accum, cur_accum_len)
+    wav_flush, tot_flush, _ = synthesize_fn(
+        flush_ids,
+        flush_tok_len,
+        voice_idx,
+        speed_row,
+        seed_i64 ^ prev_tot,
+    )
+    mid_wav, mid_tot = _scatter_append_waveform(prev_wav, prev_tot, wav_flush, tot_flush, do_flush)
+
+    staged_accum = torch.where(
+        do_flush[0],
+        fresh_accum,
+        torch.where(active[0], appended_accum, cur_accum),
+    )
+    staged_len = torch.where(
+        do_flush,
+        fresh_len,
+        torch.where(active, appended_len, cur_accum_len),
+    )
+
+    # 3. On the terminal prefill chunk (`do_sample`), synthesize remaining `staged_accum` and append.
+    term_ids, term_tok_len = _build_padded_model_inputs(staged_accum, staged_len)
+    wav_term, tot_term, _ = synthesize_fn(
+        term_ids,
+        term_tok_len,
+        voice_idx,
+        speed_row,
+        seed_i64 ^ mid_tot,
+    )
+    final_wav, final_tot = _scatter_append_waveform(mid_wav, mid_tot, wav_term, tot_term, do_sample)
+
+    waveform_cache.index_copy_(0, slot, final_wav)
+    total_audio_samples.index_copy_(0, slot, final_tot)
+    chunk_cursor.index_copy_(0, slot, torch.where(do_sample, torch.ones_like(prev_cursor), prev_cursor))
+
+    next_slot_accum = torch.where(do_sample[0], torch.zeros_like(staged_accum), staged_accum)
+    next_slot_len = torch.where(do_sample, torch.zeros_like(staged_len), staged_len)
+    accum_phonemes.index_copy_(0, slot, next_slot_accum.unsqueeze(0))
+    accum_len.index_copy_(0, slot, next_slot_len)
+
+    return final_wav[:, :SAMPLES_PER_STEP], final_tot
 
 
 @torch.no_grad()
@@ -160,34 +324,36 @@ def prepare(
     torch.cuda.set_device(device)
 
     max_active = config.max_active
+    record_slots = request_capacity(max_active)
     prefill_chunk = config.prefill_chunk
     max_ctx = config.max_context
+    pages = max_active * (max_ctx // PAGE_TOKENS)
     max_mel_frames = config.max_mel_frames
-    max_waveform_samples = max_mel_frames * SAMPLES_PER_MEL_FRAME
-    feature_slots = config.feature_slots
+    max_total_waveform_samples = config.resolved_total_waveform_samples()
+    feature_slots = max(config.feature_slots, record_slots)
     max_ref_samples = config.max_ref_audio_samples
     vocab = VOCAB_SIZE
 
     if core_storage is not None:
         state_pool = core_storage.device_allocate(
             "continuations",
-            (max_active + 1, 512),
+            (record_slots + 1, 512),
             torch.uint8,
             group="STATE_ROWS",
-            maximum=max_active + 1,
-            units=max_active + 1,
+            maximum=record_slots + 1,
+            units=record_slots + 1,
         )
         kv_pages = core_storage.device_allocate(
             "kv_pages",
-            (max_ctx // PAGE_TOKENS, 1024),
+            (pages, 1024),
             torch.uint8,
             group="KV_PAGES",
-            maximum=4096,
-            units=max_ctx // PAGE_TOKENS,
+            maximum=max(4096, pages),
+            units=pages,
         )
     else:
-        state_pool = torch.zeros((max_active + 1, 512), device=device, dtype=torch.uint8)
-        kv_pages = torch.zeros((max_ctx // PAGE_TOKENS, 1024), device=device, dtype=torch.uint8)
+        state_pool = torch.zeros((record_slots + 1, 512), device=device, dtype=torch.uint8)
+        kv_pages = torch.zeros((pages, 1024), device=device, dtype=torch.uint8)
 
     transient_ctx = core_storage.transient if core_storage is not None else nullcontext
     alloc_fn = persistent_empty if core_storage is not None else None
@@ -229,10 +395,10 @@ def prepare(
     record_numeric_tensor(eos_only_logits)
     record_numeric_tensor(continue_only_logits)
 
-    # Standard Helios AR streaming speech runtime buffers.
-    completion = CompletionOutputs.allocate((2, max_active, 24), device=device)
-    req_state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=max_active)
-    admit_bufs = AdmissionBuffers.allocate(device, vocab_size=vocab, capacity=max_active)
+    # Standard Helios AR streaming speech runtime buffers (`record_slots` physical slots, `max_active` batch rows).
+    completion = CompletionOutputs.allocate((2, record_slots, 24), device=device)
+    req_state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=record_slots)
+    admit_bufs = AdmissionBuffers.allocate(device, vocab_size=vocab, capacity=record_slots)
     frame_index = torch.zeros(1, device=device, dtype=torch.int32)
     submission_sequence = torch.zeros(1, device=device, dtype=torch.int64)
 
@@ -257,15 +423,16 @@ def prepare(
     audio_live_rows = torch.ones(1, device=device, dtype=torch.int32)
     slot_voice_index = torch.full((feature_slots,), -1, device=device, dtype=torch.int64)
 
-    # Audio output readback buffer: [max_active, 1, SAMPLES_PER_STEP] = [1, 1, 2400] float32 (100 ms @ 24 kHz).
+    # Audio output readback buffers: `[max_active, 1, SAMPLES_PER_STEP]` for decode/resume and `[1, 1, SAMPLES_PER_STEP]` for prefill.
     audio_pcm = torch.zeros((max_active, 1, SAMPLES_PER_STEP), device=device, dtype=torch.float32)
+    audio_pcm_prefill = torch.zeros((1, 1, SAMPLES_PER_STEP), device=device, dtype=torch.float32)
 
-    # Per-request synthesis state: accumulated phoneme buffer, synthesized 24 kHz waveform, and chunk cursor.
-    accum_phonemes = torch.zeros((max_active, MAX_PHONEME_TOKENS), device=device, dtype=torch.int64)
-    accum_len = torch.zeros(max_active, device=device, dtype=torch.int64)
-    waveform_cache = torch.zeros((max_active, max_waveform_samples), device=device, dtype=torch.float32)
-    total_audio_samples = torch.zeros(max_active, device=device, dtype=torch.int64)
-    chunk_cursor = torch.zeros(max_active, device=device, dtype=torch.int64)
+    # Per-slot synthesis state: accumulated phoneme buffer, synthesized 24 kHz waveform, and chunk cursor.
+    accum_phonemes = torch.zeros((record_slots, MAX_PHONEME_TOKENS), device=device, dtype=torch.int64)
+    accum_len = torch.zeros(record_slots, device=device, dtype=torch.int64)
+    waveform_cache = torch.zeros((record_slots, max_total_waveform_samples), device=device, dtype=torch.float32)
+    total_audio_samples = torch.zeros(record_slots, device=device, dtype=torch.int64)
+    chunk_cursor = torch.zeros(record_slots, device=device, dtype=torch.int64)
     logits_buf = torch.zeros((max_active, vocab), device=device, dtype=torch.float32)
 
     prepared_admission = PreparedAdmission(
@@ -274,7 +441,7 @@ def prepare(
         completion,
         frame_index,
         submission_sequence,
-        capacity=max_active,
+        capacity=record_slots,
     )
     prepared_admission.prepare()
 
@@ -313,6 +480,10 @@ def prepare(
     )
     prepared_snapshot.prepare()
 
+    row_arange = torch.arange(max_active, device=device, dtype=torch.int64)
+    slot_arange = torch.arange(record_slots, device=device, dtype=torch.int64)
+    sample_arange = torch.arange(SAMPLES_PER_STEP, device=device, dtype=torch.int64)
+
     _record_numeric_buffers(
         req_state,
         admit_bufs,
@@ -337,38 +508,67 @@ def prepare(
         audio_live_rows,
         slot_voice_index,
         audio_pcm,
+        audio_pcm_prefill,
         accum_phonemes,
         accum_len,
         waveform_cache,
         total_audio_samples,
         chunk_cursor,
         logits_buf,
+        row_arange,
+        slot_arange,
+        sample_arange,
+        *completion.buffers().values(),
     )
 
-    def _active_row() -> torch.Tensor:
-        return (live_rows[0:1] > 0) & (row_slot_ids[0:1] >= 0) & (row_slot_ids[0:1] < max_active)
+    def _clear_output_samples() -> None:
+        f_idx = (frame_index & 1).long()
+        cur_frame = completion.records.index_select(0, f_idx)[0]
+        updated = torch.cat(
+            [cur_frame[:, :7], torch.zeros_like(cur_frame[:, 7:8]), cur_frame[:, 8:]],
+            dim=1,
+        )
+        completion.records.index_copy_(0, f_idx, updated.unsqueeze(0))
 
-    def _write_output_samples(requested_samples: torch.Tensor, active: torch.Tensor) -> None:
-        frame_idx = (frame_index & 1).long()
-        status = completion.records.index_select(0, frame_idx)[0, 0, 5]
-        valid_emit = active[0] & ((status == 1) | (status == 2))
-        out_samples = torch.where(
+    def _write_slot_output_samples(
+        slot_active: torch.Tensor,
+        slot_samples: torch.Tensor,
+    ) -> None:
+        f_idx = (frame_index & 1).long()
+        cur_frame = completion.records.index_select(0, f_idx)[0]
+        status = cur_frame[:, 5]
+        valid_emit = slot_active & ((status == 1) | (status == 2))
+        out_col = torch.where(
             valid_emit,
-            requested_samples[0].to(status.dtype),
+            slot_samples.to(cur_frame.dtype),
             torch.zeros_like(status),
-        ).view(1)
-        completion.records[:, 0, 7].index_copy_(0, frame_idx, out_samples)
+        ).unsqueeze(1)
+        updated = torch.cat([cur_frame[:, :7], out_col, cur_frame[:, 8:]], dim=1)
+        completion.records.index_copy_(0, f_idx, updated.unsqueeze(0))
 
     def run_init() -> None:
-        req_state.consumed_tokens.zero_()
-        req_state.generated_tokens.zero_()
-        prepared_admission()
-        accum_phonemes.zero_()
-        accum_len.zero_()
-        waveform_cache.zero_()
-        total_audio_samples.zero_()
-        chunk_cursor.zero_()
-        audio_pcm.zero_()
+        prepared_admission.validate()
+        cnt = admit_bufs.admission_count[0].to(torch.int64).clamp(0, record_slots)
+        adm_idx = slot_arange < cnt
+        adm_slots = admit_bufs.admission_slots[:record_slots].to(torch.int64)
+        valid_adm = (
+            adm_idx
+            & (adm_slots >= 0)
+            & (adm_slots < record_slots)
+            & (prepared_admission.errors[:record_slots] == 0)
+        )
+        reset_mask = (valid_adm.unsqueeze(1) & (adm_slots.unsqueeze(1) == slot_arange.unsqueeze(0))).any(dim=0)
+
+        req_state.consumed_tokens.masked_fill_(reset_mask, 0)
+        prepared_admission.apply()
+        _clear_output_samples()
+
+        m2 = reset_mask.unsqueeze(1)
+        accum_phonemes.masked_fill_(m2, 0)
+        accum_len.masked_fill_(reset_mask, 0)
+        waveform_cache.masked_fill_(m2, 0.0)
+        total_audio_samples.masked_fill_(reset_mask, 0)
+        chunk_cursor.masked_fill_(reset_mask, 0)
 
     def run_audio_encode() -> None:
         slot = audio_feature_slot[0:1].long().clamp(0, feature_slots - 1)
@@ -383,51 +583,22 @@ def prepare(
         )
         slot_voice_index.index_copy_(0, slot, resolved)
         prepared_audio_completion()
+        _clear_output_samples()
 
     def run_prefill() -> None:
-        active = _active_row()
+        slot = row_slot_ids[0:1].long().clamp(0, record_slots - 1)
+        st = req_state.status.index_select(0, slot)
+        gen = req_state.generation.index_select(0, slot)
+        active = (
+            (live_rows[0:1] > 0)
+            & (row_slot_ids[0:1] >= 0)
+            & (row_slot_ids[0:1] < record_slots)
+            & (st == 1)
+            & (gen == row_generations[0:1])
+        )
         do_sample = active & (sample_enabled[0:1] != 0)
 
-        # 1. Parallel zero-sync compaction of valid IPA tokens (filtering <pad>=0, <unk>=7, <eos>=8).
-        pos = torch.arange(prefill_chunk, device=device, dtype=torch.int64)
-        n_tok = query_lengths[0:1].long().clamp(1, prefill_chunk)
-        t_raw = token_ids.long().clamp(0, vocab - 1)
-        is_valid = (
-            active[0]
-            & (pos < n_tok)
-            & (t_raw > 0)
-            & (t_raw != UNK_TOKEN_ID)
-            & (t_raw != EOS_TOKEN_ID)
-        )
-        rank_in_chunk = torch.cumsum(is_valid.to(torch.int64), dim=0) - 1
-        dest_pos = accum_len[0:1] + rank_in_chunk
-        can_write = is_valid & (dest_pos >= 0) & (dest_pos < MAX_PHONEME_TOKENS)
-
-        j_idx = torch.arange(MAX_PHONEME_TOKENS, device=device, dtype=torch.int64).unsqueeze(1)
-        match = can_write.unsqueeze(0) & (dest_pos.unsqueeze(0) == j_idx)  # [510, prefill_chunk]
-        has_new = match.any(dim=1)
-        new_vals = (match.to(torch.int64) * t_raw.unsqueeze(0)).sum(dim=1)
-        updated_accum = torch.where(has_new, new_vals, accum_phonemes[0])
-        new_accum_len = (accum_len[0:1] + can_write.to(torch.int64).sum().view(1)).clamp(0, MAX_PHONEME_TOKENS)
-
-        # Ensure at least 1 spoken space token if input contained exclusively filtered symbols.
-        eff_phoneme_len = torch.where(new_accum_len > 0, new_accum_len, torch.ones_like(new_accum_len))
-        fallback_first = torch.where(
-            new_accum_len > 0,
-            updated_accum[0:1],
-            torch.full((1,), _SPACE_TOKEN_ID, device=device, dtype=torch.int64),
-        )
-        eff_phonemes = torch.cat([fallback_first, updated_accum[1:]], dim=0)
-
-        # Build `[0, *eff_phonemes[:eff_phoneme_len], 0, 0, ...]` of static shape `[1, 512]`.
-        m_idx = torch.arange(MAX_MODEL_TOKENS, device=device, dtype=torch.int64)
-        src_p_idx = (m_idx - 1).clamp(0, MAX_PHONEME_TOKENS - 1)
-        gathered_p = eff_phonemes.index_select(0, src_p_idx)
-        in_body = (m_idx >= 1) & (m_idx <= eff_phoneme_len)
-        padded_input_ids = torch.where(in_body, gathered_p, torch.zeros_like(gathered_p)).unsqueeze(0)
-        valid_tok_len = eff_phoneme_len + 2  # [1] in 3..512
-
-        # 2. Resolve preset voice index from AUDIO_ENCODE slot or LANGUAGE_INDEX fallback.
+        # 1. Resolve preset voice index from AUDIO_ENCODE slot or LANGUAGE_INDEX fallback.
         has_a_slot = audio_feature_slots[0:1] >= 0
         a_slot = audio_feature_slots[0:1].long().clamp(0, feature_slots - 1)
         encoded_v = slot_voice_index.index_select(0, a_slot)
@@ -439,42 +610,40 @@ def prepare(
         default_v = torch.full((1,), DEFAULT_VOICE_INDEX, device=device, dtype=torch.int64)
         eff_voice_idx = torch.where(has_preset_v, encoded_v, torch.where(has_lang, lang_v, default_v))
 
-        # 3. Synthesize complete 24 kHz waveform under ATen/cuBLAS (cudnn=False for 44-bit CoreStorage safety).
-        slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
-        seed_i64 = req_state.seed.view(max_active).to(torch.int64).index_select(0, slot)
+        # 2. Fold incoming prefill_512 phoneme chunk into `waveform_cache[slot]` under ATen/cuBLAS (cudnn=False).
+        seed_i64 = req_state.seed.view(record_slots).to(torch.int64).index_select(0, slot)
         with torch.backends.cudnn.flags(enabled=False):
-            wav, tot_samples, _ = kokoro.synthesize(
-                padded_input_ids,
-                valid_tok_len,
-                eff_voice_idx,
-                speed[0:1],
-                seed_i64,
+            head_wav, final_tot = fold_prefill_phoneme_chunk(
+                slot=slot,
+                active=active,
+                do_sample=do_sample,
+                token_ids=token_ids,
+                query_length=query_lengths[0:1],
+                voice_idx=eff_voice_idx,
+                speed_row=speed[0:1],
+                seed_i64=seed_i64,
+                accum_phonemes=accum_phonemes,
+                accum_len=accum_len,
+                waveform_cache=waveform_cache,
+                total_audio_samples=total_audio_samples,
+                chunk_cursor=chunk_cursor,
+                synthesize_fn=kokoro.synthesize,
+                prefill_chunk=prefill_chunk,
+                vocab=vocab,
             )
-
-        # Commit synthesized waveform when terminal prefill (`do_sample`), or retain staged phonemes otherwise.
-        waveform_cache[0].copy_(torch.where(do_sample[0], wav[0], waveform_cache[0]))
-        total_audio_samples.copy_(torch.where(do_sample, tot_samples, total_audio_samples))
-        chunk_cursor.copy_(torch.where(do_sample, torch.ones_like(chunk_cursor), chunk_cursor))
-
-        accum_phonemes[0].copy_(
-            torch.where(
-                do_sample[0],
-                torch.zeros_like(accum_phonemes[0]),
-                torch.where(active[0], updated_accum, accum_phonemes[0]),
-            )
-        )
-        accum_len.copy_(
-            torch.where(
-                do_sample,
-                torch.zeros_like(accum_len),
-                torch.where(active, new_accum_len, accum_len),
-            )
-        )
 
         # Emit EOS immediately if the entire utterance fits in chunk 0 (<= 2,400 samples).
-        fits_single_chunk = do_sample & (tot_samples <= SAMPLES_PER_STEP)
-        logits_buf.copy_(torch.where(fits_single_chunk.unsqueeze(1), eos_only_logits, continue_only_logits))
+        fits_single_chunk = do_sample & (final_tot <= SAMPLES_PER_STEP)
+        logits_buf[0:1].copy_(
+            torch.where(fits_single_chunk.unsqueeze(1), eos_only_logits[0:1], continue_only_logits[0:1])
+        )
 
+        prev_pending = request_pending_token.index_select(0, slot)
+        request_pending_token.index_copy_(
+            0,
+            slot,
+            torch.where(active, torch.full_like(prev_pending, -1), prev_pending),
+        )
         prev_consumed = req_state.consumed_tokens.index_select(0, slot)
         req_state.consumed_tokens.index_copy_(
             0,
@@ -485,47 +654,73 @@ def prepare(
 
         first_count = torch.where(
             do_sample,
-            tot_samples.clamp(0, SAMPLES_PER_STEP),
-            torch.zeros_like(tot_samples),
+            final_tot.clamp(0, SAMPLES_PER_STEP),
+            torch.zeros_like(final_tot),
         )
-        s_off = torch.arange(SAMPLES_PER_STEP, device=device, dtype=torch.int64)
-        first_chunk = torch.where(s_off < first_count, wav[0, :SAMPLES_PER_STEP], torch.zeros_like(audio_pcm[0, 0]))
-        audio_pcm[0, 0].copy_(torch.where(do_sample[0], first_chunk, torch.zeros_like(first_chunk)))
-        _write_output_samples(first_count, do_sample)
+        first_chunk = torch.where(
+            sample_arange < first_count,
+            head_wav[0, :SAMPLES_PER_STEP],
+            torch.zeros_like(audio_pcm_prefill[0, 0]),
+        )
+        masked_first = torch.where(do_sample[0], first_chunk, torch.zeros_like(first_chunk))
+        audio_pcm_prefill[0, 0].copy_(masked_first)
+        audio_pcm[0, 0].copy_(masked_first)
+
+        slot_mask = (slot_arange == slot[0]) & do_sample[0]
+        slot_counts = torch.where(slot_mask, first_count[0], torch.zeros_like(slot_arange))
+        _write_slot_output_samples(slot_mask, slot_counts)
 
     def run_decode() -> None:
-        active = _active_row()
-        request_pending_token.fill_(-1)
+        slots = row_slot_ids.to(torch.int64).clamp(0, record_slots - 1)
+        in_live = (
+            (row_arange < live_rows[0].to(torch.int64))
+            & (row_slot_ids >= 0)
+            & (row_slot_ids < record_slots)
+        )
+        st = req_state.status.index_select(0, slots)
+        gen = req_state.generation.index_select(0, slots)
+        active = in_live & (st == 1) & (gen == row_generations)
 
-        start_sample = chunk_cursor[0:1] * SAMPLES_PER_STEP
-        rem = (total_audio_samples[0:1] - start_sample).clamp(0, SAMPLES_PER_STEP)
-        is_last = (start_sample + SAMPLES_PER_STEP) >= total_audio_samples[0:1]
+        match_bs = active.unsqueeze(1) & (slots.unsqueeze(1) == slot_arange.unsqueeze(0))
+        slot_active = match_bs.any(dim=0)
+        slot_row_idx = match_bs.to(torch.int64).argmax(dim=0)
+
+        request_pending_token.masked_fill_(slot_active, -1)
+
+        cur_cursor = chunk_cursor.index_select(0, slots)
+        tot_samp = total_audio_samples.index_select(0, slots)
+        start_sample = cur_cursor * SAMPLES_PER_STEP
+        rem = (tot_samp - start_sample).clamp(0, SAMPLES_PER_STEP)
+        is_last = (start_sample + SAMPLES_PER_STEP) >= tot_samp
 
         logits_buf.copy_(torch.where(is_last.unsqueeze(1), eos_only_logits, continue_only_logits))
 
-        slot = row_slot_ids[0:1].long().clamp(0, max_active - 1)
-        prev_consumed = req_state.consumed_tokens.index_select(0, slot)
-        req_state.consumed_tokens.index_copy_(
-            0,
-            slot,
-            torch.where(active, prev_consumed + 1, prev_consumed),
+        req_state.consumed_tokens.copy_(
+            torch.where(slot_active, req_state.consumed_tokens + 1, req_state.consumed_tokens)
         )
         prepared_sampling()
 
-        s_off = torch.arange(SAMPLES_PER_STEP, device=device, dtype=torch.int64)
-        gather_idx = (start_sample + s_off).clamp(0, max_waveform_samples - 1)
-        raw_chunk = waveform_cache[0].index_select(0, gather_idx)
-        masked_chunk = torch.where(active[0] & (s_off < rem), raw_chunk, torch.zeros_like(raw_chunk))
-        audio_pcm[0, 0].copy_(masked_chunk)
+        s_off = sample_arange.unsqueeze(0)
+        gather_idx = (start_sample.unsqueeze(1) + s_off).clamp(0, max_total_waveform_samples - 1)
+        slot_wavs = waveform_cache.index_select(0, slots)
+        raw_chunks = torch.gather(slot_wavs, 1, gather_idx)
+        masked_chunks = torch.where(
+            active.unsqueeze(1) & (s_off < rem.unsqueeze(1)),
+            raw_chunks,
+            torch.zeros_like(raw_chunks),
+        )
+        audio_pcm[:, 0, :].copy_(masked_chunks)
 
-        _write_output_samples(rem, active)
-        chunk_cursor.copy_(torch.where(active, chunk_cursor + 1, chunk_cursor))
+        rem_by_slot = rem.index_select(0, slot_row_idx)
+        _write_slot_output_samples(slot_active, rem_by_slot)
+        chunk_cursor.copy_(torch.where(slot_active, chunk_cursor + 1, chunk_cursor))
 
     def run_snapshot() -> None:
         prepared_snapshot()
+        _clear_output_samples()
 
     admit_map = {f.name: getattr(admit_bufs, f.name) for f in fields(admit_bufs)}
-    memory_capacity = torch.tensor([max_active + 1, max_ctx // PAGE_TOKENS], device=device, dtype=torch.int64)
+    memory_capacity = torch.tensor([record_slots + 1, pages], device=device, dtype=torch.int64)
     record_numeric_tensor(memory_capacity)
 
     buffers = {
@@ -553,6 +748,7 @@ def prepare(
         "kv_pages": kv_pages,
         "request_pending_token": request_pending_token,
         "audio_pcm": audio_pcm,
+        "audio_pcm_prefill": audio_pcm_prefill,
     }
 
     init_inputs = ("row_slot_ids", "row_generations", "live_rows", *admit_map.keys())
@@ -585,6 +781,7 @@ def prepare(
         "page_tables",
     )
     audio_rb = (OutputReadback("audio_pcm", rank_zero_only=True),)
+    audio_rb_prefill = (OutputReadback("audio_pcm_prefill", rank_zero_only=True),)
     prefill_name = f"prefill_{prefill_chunk}"
 
     signatures = {
@@ -611,10 +808,10 @@ def prepare(
         ),
         prefill_name: GraphSignature(
             kind="prefill",
-            batch_capacity=max_active,
+            batch_capacity=1,
             token_capacity=prefill_chunk,
             inputs=prefill_inputs,
-            output_bindings=audio_rb,
+            output_bindings=audio_rb_prefill,
         ),
         "decode_1": GraphSignature(
             kind="decode",
@@ -624,11 +821,15 @@ def prepare(
             output_bindings=audio_rb,
         ),
     }
+    def run_resume() -> None:
+        sample_enabled.fill_(1)
+        run_decode()
+
     forwards = {
         "init": run_init,
         "restore": run_init,
         "snapshot": run_snapshot,
-        "resume": run_decode,
+        "resume": run_resume,
         "audio_encode": run_audio_encode,
         prefill_name: run_prefill,
         "decode_1": run_decode,
@@ -654,8 +855,21 @@ def prepare(
     )
 
     run_init()
+    req_state.generation.zero_()
+    req_state.consumed_tokens.zero_()
+    req_state.generated_tokens.zero_()
+    req_state.pending_token.fill_(-1)
+    req_state.status.zero_()
+    req_state.error_code.zero_()
     slot_voice_index.fill_(-1)
+    accum_phonemes.zero_()
+    accum_len.zero_()
+    waveform_cache.zero_()
+    total_audio_samples.zero_()
+    chunk_cursor.zero_()
     audio_tensor.zero_()
+    audio_pcm.zero_()
+    audio_pcm_prefill.zero_()
     logits_buf.zero_()
     torch.cuda.synchronize(device)
     release_unused()
@@ -668,14 +882,15 @@ def prepare(
 
     continuation = c.state_view("state_pool", 64 * 8)
     pending = c.state_view("request_pending_token", 8)
-    audio_out_prefill = [c.output_binding("audio_pcm", p.AUDIO_PCM_F32, rate_hz=SAMPLE_RATE, default_variant=False)]
+    audio_out_prefill = [c.output_binding("audio_pcm_prefill", p.AUDIO_PCM_F32, rate_hz=SAMPLE_RATE, default_variant=False)]
+    audio_out_resume = [c.output_binding("audio_pcm", p.AUDIO_PCM_F32, rate_hz=SAMPLE_RATE, default_variant=False)]
     audio_out_decode = [c.output_binding("audio_pcm", p.AUDIO_PCM_F32, rate_hz=SAMPLE_RATE, default_variant=True)]
     graphs = c.graph_contracts(
         signatures,
         inputs_map,
         continuation=continuation,
         pending=pending,
-        outputs={prefill_name: audio_out_prefill, "resume": audio_out_prefill, "decode_1": audio_out_decode},
+        outputs={prefill_name: audio_out_prefill, "resume": audio_out_resume, "decode_1": audio_out_decode},
     )
     regions = [
         {"kind": p.CONTINUATION_STATE, "storage": continuation, "tokens_per_record": 1, "window_tokens": 0},
@@ -742,8 +957,8 @@ def prepare(
         "model_contract": model_contract,
         "max_sequence_tokens": max_ctx,
         "prefill_chunk_size": prefill_chunk,
-        "pages": max_ctx // PAGE_TOKENS,
-        "state_rows": max_active,
+        "pages": pages,
+        "state_rows": record_slots,
         "snapshots": 0,
         "page_tokens": PAGE_TOKENS,
         "frontend": frontend,
@@ -757,6 +972,7 @@ def prepare(
         kv_pages,
         audio_tensor,
         audio_pcm,
+        audio_pcm_prefill,
         accum_phonemes,
         waveform_cache,
         logits_buf,
@@ -775,7 +991,7 @@ def prepare(
         max_active=max_active,
         server_config=server_config,
         memory_report={
-            "pages": max_ctx // PAGE_TOKENS,
+            "pages": pages,
             "weights_bytes": weights_bytes,
             "free_device_bytes": free_bytes,
             "total_device_bytes": total_bytes,

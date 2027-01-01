@@ -9,7 +9,7 @@ Audio and speech model recipes and preparation components for
 
 | Alias | Checkpoint | Output geometry | Quantization flags | Notes |
 | --- | --- | --- | --- | --- |
-| `kokoro-82m` | `hexgrad/Kokoro-82M` (`f3ff3571`) | `24,000 Hz` mono `AUDIO_PCM_F32` (`2,400` samples / `100 ms` per decode step) | `--quantization {bf16,mxfp8}` | StyleTTS 2 + ISTFTNet 24 kHz TTS with all 54 built-in preset voices, runtime `speed` (`0.5..=2.0`), 178-token IPA `tokenizer.json`, and offline English G2P fallback (`phonemize_text`). |
+| `kokoro-82m` | `hexgrad/Kokoro-82M` (`f3ff3571`) | `24,000 Hz` mono `AUDIO_PCM_F32` (`2,400` samples / `100 ms` per decode step) | `--quantization {bf16,mxfp8}` | Multi-stream (`--max-concurrency` default `8`, up to `32`) StyleTTS 2 + ISTFTNet 24 kHz TTS (`2,400` mel frames / `60.0 s` per acoustic pass, multi-chunk `prefill_512` phoneme folding up to `120.0 s` / `2,880,000` samples per slot, `2,560`-token context) with all 54 built-in preset voices, runtime `speed` (`0.5..=2.0`), 178-token IPA `tokenizer.json`, and offline English G2P fallback (`phonemize_text`). |
 | `qwen3-tts-0.6b-base` | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | `24,000 Hz` mono `AUDIO_PCM_F32` (`1,920` samples / `80 ms` per decode step) | `bf16` | Autoregressive 12.5 Hz 16-codebook speech synthesis with GPU `AUDIO_ENCODE` zero-shot speaker conditioning. |
 
 ## Repository layout

@@ -36,6 +36,9 @@ from hyperflare_audio_recipes.recipes.kokoro_82m.recipe import (
     EOS_TOKEN_ID,
     MAX_CONTEXT_TOKENS,
     MAX_MEL_FRAMES,
+    MAX_PHONEME_TOKENS,
+    MAX_TOTAL_WAVEFORM_SAMPLES,
+    MAX_WAVEFORM_SAMPLES,
     PAD_TOKEN_ID,
     PAGE_TOKENS,
     PREFILL_CHUNK_TOKENS,
@@ -636,7 +639,13 @@ def test_kokoro_82m_registered_and_offline_importable():
     assert STREAM_SPEC.channels == 1
     assert STREAM_SPEC.samples_per_step == SAMPLES_PER_STEP == 2_400
     assert PREFILL_CHUNK_TOKENS == 512
-    assert MAX_MEL_FRAMES == 1_200
+    assert MAX_MEL_FRAMES == 2_400
+    assert MAX_WAVEFORM_SAMPLES == 1_440_000
+    assert MAX_TOTAL_WAVEFORM_SAMPLES == 2_880_000
+    assert MAX_CONTEXT_TOKENS == 2_560
+    assert MAX_CONTEXT_TOKENS % PAGE_TOKENS == 0
+    assert RECIPE.ranks[1].state_row_bytes == 12 * 1024 * 1024
+    assert RECIPE.ranks[1].graph_bytes == 768 * 1024 * 1024
     assert DEFAULT_VOICE == "af_heart"
     assert PRESET_VOICES[DEFAULT_VOICE_INDEX] == "af_heart"
     assert DEFAULT_LANGUAGE == "en-us"
@@ -646,8 +655,11 @@ def test_kokoro_82m_registered_and_offline_importable():
 def test_kokoro_parameters_and_quantization_validation():
     default_params = KokoroParameters()
     assert default_params.quantization == "bf16"
-    mxfp8_params = KokoroParameters(quantization="mxfp8")
+    assert default_params.max_concurrency == 8
+    assert default_params.max_concurrency_limit == 32
+    mxfp8_params = KokoroParameters(quantization="mxfp8", max_concurrency=16)
     assert mxfp8_params.quantization == "mxfp8"
+    assert mxfp8_params.max_concurrency == 16
 
     ckpt = RECIPE.checkpoints[0]
     bf16_bytes = RECIPE.weights_bytes(ckpt, 1, default_params)
@@ -658,6 +670,10 @@ def test_kokoro_parameters_and_quantization_validation():
 
     with pytest.raises(ValueError, match="unsupported Kokoro quantization"):
         KokoroParameters(quantization="fp4")
+    with pytest.raises(ValueError, match="max_concurrency must lie in"):
+        KokoroParameters(max_concurrency=0)
+    with pytest.raises(ValueError, match="max_concurrency must lie in"):
+        KokoroParameters(max_concurrency=64)
 
 
 def test_kokoro_preset_voice_wav_markers_roundtrip():
@@ -751,6 +767,219 @@ def test_kokoro_tokenizer_1to1_ipa_and_ascii_g2p_fallback():
     valid_after_filter = [tid for tid in raw_ids if tid not in (PAD_TOKEN_ID, UNK_TOKEN_ID, EOS_TOKEN_ID)]
     assert len(valid_after_filter) >= 15
     assert vocab["ɡ"] in valid_after_filter
+
+
+def test_kokoro_multi_chunk_prefill_folding_and_memory_planning_cpu(tmp_path: Path):
+    import torch
+    from ignition import planning
+
+    from hyperflare_audio_recipes.recipes.kokoro_82m.bootstrap import (
+        PreparationConfig,
+        fold_prefill_phoneme_chunk,
+    )
+    from hyperflare_audio_recipes.recipes.kokoro_82m.model import PreparedKokoroModel
+
+    # 1. Verify 32 GiB MXFP8 and 96 GiB BF16 memory plans fit cleanly at default and maximum concurrency.
+    ckpt = RECIPE.checkpoints[0]
+    sm120_32gb = (planning.Gpu(0, "NVIDIA RTX 5090", "GPU-0000", 32 << 30, 31 << 30, (12, 0)),)
+    sm120_96gb = (planning.Gpu(0, "NVIDIA RTX PRO 6000 Blackwell", "GPU-0001", 96 << 30, 95 << 30, (12, 0)),)
+
+    mxfp8_plan_8 = planning.fit(
+        RECIPE,
+        ckpt,
+        sm120_32gb,
+        parameters=KokoroParameters(quantization="mxfp8", max_concurrency=8),
+    )
+    mxfp8_plan_32 = planning.fit(
+        RECIPE,
+        ckpt,
+        sm120_32gb,
+        parameters=KokoroParameters(quantization="mxfp8", max_concurrency=32),
+    )
+    bf16_plan_8 = planning.fit(
+        RECIPE,
+        ckpt,
+        sm120_96gb,
+        parameters=KokoroParameters(quantization="bf16", max_concurrency=8),
+    )
+    bf16_plan_32 = planning.fit(
+        RECIPE,
+        ckpt,
+        sm120_96gb,
+        parameters=KokoroParameters(quantization="bf16", max_concurrency=32),
+    )
+    assert mxfp8_plan_8.fits is True
+    assert mxfp8_plan_32.fits is True
+    assert bf16_plan_8.fits is True
+    assert bf16_plan_32.fits is True
+    assert mxfp8_plan_8.declared_context == MAX_CONTEXT_TOKENS == 2_560
+    assert bf16_plan_8.declared_context == MAX_CONTEXT_TOKENS == 2_560
+    assert PreparationConfig().resolved_total_waveform_samples() == MAX_TOTAL_WAVEFORM_SAMPLES == 2_880_000
+
+    # 2. Verify multi-chunk (> 510 phoneme) accumulation, overflow synthesis, and terminal concatenation on CPU.
+    synth_dir = _write_synthetic_kokoro_snapshot(tmp_path / "synthetic_kokoro_cpu")
+    cfg = KokoroConfig.from_checkpoint(synth_dir)
+    max_mel_per_pass = 64
+    max_total_samples = 3 * max_mel_per_pass * 600
+    cpu_model = PreparedKokoroModel(cfg, num_voices=len(PRESET_VOICES), max_mel_frames=max_mel_per_pass)
+    cpu_model.load_checkpoint(synth_dir, PRESET_VOICES)
+    cpu_model.eval()
+
+    phrase = [cfg.vocab[c] for c in "kˈOkəɹO spˈiʧ! "]
+    chunk0_valid = (phrase * 25)[:340]  # 340 IPA tokens
+    chunk1_valid = (phrase * 25)[:320]  # 320 IPA tokens (340 + 320 = 660 > 510 -> flushes chunk0)
+    chunk2_valid = (phrase * 20)[:230]  # 230 IPA tokens (320 + 230 = 550 > 510 -> flushes chunk1 + synthesizes chunk2)
+    assert len(chunk0_valid) + len(chunk1_valid) > MAX_PHONEME_TOKENS
+    assert len(chunk1_valid) + len(chunk2_valid) > MAX_PHONEME_TOKENS
+
+    record_slots = 4
+    accum_phonemes = torch.zeros((record_slots, MAX_PHONEME_TOKENS), dtype=torch.int64)
+    accum_len = torch.zeros(record_slots, dtype=torch.int64)
+    waveform_cache = torch.zeros((record_slots, max_total_samples), dtype=torch.float32)
+    total_audio_samples = torch.zeros(record_slots, dtype=torch.int64)
+    chunk_cursor = torch.zeros(record_slots, dtype=torch.int64)
+
+    # Seed non-participating slot 1 with sentinels to verify strict slot isolation.
+    accum_phonemes[1].fill_(43)
+    accum_len[1] = 17
+    waveform_cache[1].fill_(0.25)
+    total_audio_samples[1] = 4_800
+    chunk_cursor[1] = 2
+
+    slot = torch.tensor([2], dtype=torch.int64)
+    voice_idx = torch.tensor([DEFAULT_VOICE_INDEX], dtype=torch.int64)
+    speed_row = torch.tensor([1.0], dtype=torch.float32)
+    seed_i64 = torch.tensor([901], dtype=torch.int64)
+
+    def _pack_chunk(valid_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        buf = torch.zeros(PREFILL_CHUNK_TOKENS, dtype=torch.int32)
+        with_filtered = [UNK_TOKEN_ID, *valid_ids, PAD_TOKEN_ID, EOS_TOKEN_ID]
+        buf[: len(with_filtered)] = torch.tensor(with_filtered, dtype=torch.int32)
+        return buf, torch.tensor([len(with_filtered)], dtype=torch.int32)
+
+    with torch.backends.mkldnn.flags(enabled=False), torch.no_grad():
+        # Chunk 0 (non-terminal, 340 <= 510): stages 340 tokens without synthesizing audio yet.
+        tok0, qlen0 = _pack_chunk(chunk0_valid)
+        _, tot0 = fold_prefill_phoneme_chunk(
+            slot=slot,
+            active=torch.tensor([True]),
+            do_sample=torch.tensor([False]),
+            token_ids=tok0,
+            query_length=qlen0,
+            voice_idx=voice_idx,
+            speed_row=speed_row,
+            seed_i64=seed_i64,
+            accum_phonemes=accum_phonemes,
+            accum_len=accum_len,
+            waveform_cache=waveform_cache,
+            total_audio_samples=total_audio_samples,
+            chunk_cursor=chunk_cursor,
+            synthesize_fn=cpu_model.synthesize,
+        )
+        assert int(tot0.item()) == 0
+        assert int(total_audio_samples[2].item()) == 0
+        assert int(accum_len[2].item()) == len(chunk0_valid) == 340
+        assert accum_phonemes[2, :340].tolist() == chunk0_valid
+        assert int(chunk_cursor[2].item()) == 0
+
+        # Inactive replay on slot 2 must perform zero state mutation.
+        _, _ = fold_prefill_phoneme_chunk(
+            slot=slot,
+            active=torch.tensor([False]),
+            do_sample=torch.tensor([False]),
+            token_ids=tok0,
+            query_length=qlen0,
+            voice_idx=voice_idx,
+            speed_row=speed_row,
+            seed_i64=seed_i64,
+            accum_phonemes=accum_phonemes,
+            accum_len=accum_len,
+            waveform_cache=waveform_cache,
+            total_audio_samples=total_audio_samples,
+            chunk_cursor=chunk_cursor,
+            synthesize_fn=cpu_model.synthesize,
+        )
+        assert int(accum_len[2].item()) == 340
+        assert int(total_audio_samples[2].item()) == 0
+
+        # Chunk 1 (non-terminal, 340 + 320 = 660 > 510): flushes chunk 0 into waveform_cache and stages chunk 1.
+        tok1, qlen1 = _pack_chunk(chunk1_valid)
+        _, tot1 = fold_prefill_phoneme_chunk(
+            slot=slot,
+            active=torch.tensor([True]),
+            do_sample=torch.tensor([False]),
+            token_ids=tok1,
+            query_length=qlen1,
+            voice_idx=voice_idx,
+            speed_row=speed_row,
+            seed_i64=seed_i64,
+            accum_phonemes=accum_phonemes,
+            accum_len=accum_len,
+            waveform_cache=waveform_cache,
+            total_audio_samples=total_audio_samples,
+            chunk_cursor=chunk_cursor,
+            synthesize_fn=cpu_model.synthesize,
+        )
+        n_seg0 = int(tot1.item())
+        assert n_seg0 > 0
+        assert int(total_audio_samples[2].item()) == n_seg0
+        assert int(accum_len[2].item()) == len(chunk1_valid) == 320
+        assert accum_phonemes[2, :320].tolist() == chunk1_valid
+        assert int(chunk_cursor[2].item()) == 0
+
+        # Chunk 2 (terminal, 320 + 230 = 550 > 510): flushes chunk 1, synthesizes chunk 2, sets cursor=1, emits chunk 0.
+        tok2, qlen2 = _pack_chunk(chunk2_valid)
+        head_wav, tot2 = fold_prefill_phoneme_chunk(
+            slot=slot,
+            active=torch.tensor([True]),
+            do_sample=torch.tensor([True]),
+            token_ids=tok2,
+            query_length=qlen2,
+            voice_idx=voice_idx,
+            speed_row=speed_row,
+            seed_i64=seed_i64,
+            accum_phonemes=accum_phonemes,
+            accum_len=accum_len,
+            waveform_cache=waveform_cache,
+            total_audio_samples=total_audio_samples,
+            chunk_cursor=chunk_cursor,
+            synthesize_fn=cpu_model.synthesize,
+        )
+        n_all = int(tot2.item())
+        assert n_all > n_seg0
+        assert int(total_audio_samples[2].item()) == n_all
+        assert int(accum_len[2].item()) == 0
+        assert int(accum_phonemes[2].abs().max().item()) == 0
+        assert int(chunk_cursor[2].item()) == 1
+        assert torch.equal(head_wav[0], waveform_cache[2, :SAMPLES_PER_STEP])
+
+        # Reference concatenation across the three <= 510-phoneme segments must match bit-for-bit.
+        expected_segments = []
+        offset_cursor = 0
+        for seg_ids in (chunk0_valid, chunk1_valid, chunk2_valid):
+            p_ids = torch.zeros((1, 512), dtype=torch.int64)
+            p_ids[0, 1 : 1 + len(seg_ids)] = torch.tensor(seg_ids, dtype=torch.int64)
+            w_ref, n_ref, _ = cpu_model.synthesize(
+                p_ids,
+                torch.tensor([len(seg_ids) + 2], dtype=torch.int64),
+                voice_idx,
+                speed_row,
+                seed_i64 ^ offset_cursor,
+            )
+            seg_n = int(n_ref.item())
+            expected_segments.append(w_ref[0, :seg_n])
+            offset_cursor += seg_n
+
+        expected_full = torch.cat(expected_segments, dim=0)
+        assert n_all == expected_full.numel()
+        assert torch.equal(waveform_cache[2, :n_all], expected_full)
+
+        # Non-participating slot 1 must remain completely untouched.
+        assert int(accum_len[1].item()) == 17
+        assert torch.all(accum_phonemes[1] == 43)
+        assert torch.all(waveform_cache[1] == 0.25)
+        assert int(total_audio_samples[1].item()) == 4_800
+        assert int(chunk_cursor[1].item()) == 2
 
 
 @pytest.mark.skipif(not _cuda_available(), reason="CUDA device required")
@@ -969,6 +1198,90 @@ def test_kokoro_cuda_zero_sync_eager_parity_voices_speed_and_export(tmp_path: Pa
         wav_slow = _run_utterance(tok_list, voice_slot=0, speed_val=SPEED_MIN, generation=13)
         wav_fast = _run_utterance(tok_list, voice_slot=0, speed_val=SPEED_MAX, generation=14)
         assert wav_slow.numel() > wav_heart_1x.numel() > wav_fast.numel()
+
+        # Multi-stream concurrent decode (`slot 0` = `af_heart`, `slot 1` = `am_fenrir` simultaneously)
+        # must preserve bit-exact per-stream waveforms and zero non-participating slots.
+        bufs["admission_count"].fill_(2)
+        bufs["admission_slots"].fill_(-1)
+        bufs["admission_slots"][0] = 0
+        bufs["admission_slots"][1] = 1
+        bufs["admission_generations"].fill_(0)
+        bufs["admission_generations"][0] = 20
+        bufs["admission_generations"][1] = 21
+        bufs["admission_seed_bits"].fill_(1234)
+        for r in (0, 1):
+            bufs["admission_parameters"][r].copy_(
+                torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0], device=device, dtype=torch.float32)
+            )
+            bufs["admission_top_k"][r] = 1
+            bufs["admission_max_new_tokens"][r] = 256
+            bufs["admission_eos_token_ids"][r].fill_(-1)
+            bufs["admission_eos_token_ids"][r, 0] = EOS_TOKEN_ID
+            bufs["admission_eos_count"][r] = 1
+        bufs["admission_histogram"].zero_()
+        bufs["admission_grammar_mask"].fill_(-1)
+        bufs["admission_grammar_enabled"].fill_(0)
+        bufs["frame_index"].fill_(0)
+        bufs["submission_sequence"].fill_(200)
+        graphs["init"].replay()
+
+        concurrent_chunks: dict[int, list[torch.Tensor]] = {0: [], 1: []}
+        for s_idx, v_slot, gen_val, seq_no in ((0, 0, 20, 201), (1, 1, 21, 202)):
+            f_bit = seq_no & 1
+            bufs["row_slot_ids"].fill_(0)
+            bufs["row_slot_ids"][0] = s_idx
+            bufs["row_generations"].fill_(0)
+            bufs["row_generations"][0] = gen_val
+            bufs["live_rows"].fill_(1)
+            bufs["token_ids"].zero_()
+            bufs["token_ids"][: len(tok_list)].copy_(
+                torch.tensor(tok_list, device=device, dtype=torch.int32)
+            )
+            bufs["query_lengths"].fill_(len(tok_list))
+            bufs["sample_enabled"].fill_(1)
+            bufs["audio_feature_slots"].fill_(v_slot)
+            bufs["language_indices"].fill_(0)
+            bufs["speed"].fill_(SPEED_DEFAULT)
+            bufs["frame_index"].fill_(f_bit)
+            bufs["submission_sequence"].fill_(seq_no)
+            graphs["prefill_512"].replay()
+            rec_s = bufs["completion_records"][f_bit, s_idx].cpu().tolist()
+            assert int(rec_s[5]) in (1, 2)
+            c_n = int(rec_s[7])
+            concurrent_chunks[s_idx].append(bufs["audio_pcm_prefill"][0, 0, :c_n].detach().cpu().clone())
+
+        active_slots = [(0, 20), (1, 21)]
+        step_seq = 203
+        while active_slots:
+            f_bit = step_seq & 1
+            bufs["row_slot_ids"].fill_(0)
+            bufs["row_generations"].fill_(0)
+            for r_i, (s_id, g_id) in enumerate(active_slots):
+                bufs["row_slot_ids"][r_i] = s_id
+                bufs["row_generations"][r_i] = g_id
+            bufs["live_rows"].fill_(len(active_slots))
+            bufs["query_lengths"].fill_(1)
+            bufs["sample_enabled"].fill_(1)
+            bufs["frame_index"].fill_(f_bit)
+            bufs["submission_sequence"].fill_(step_seq)
+            graphs["decode_1"].replay()
+            next_active = []
+            for r_i, (s_id, g_id) in enumerate(active_slots):
+                rec_s = bufs["completion_records"][f_bit, s_id].cpu().tolist()
+                st_s, out_s = int(rec_s[5]), int(rec_s[7])
+                assert st_s in (1, 2)
+                if out_s > 0:
+                    concurrent_chunks[s_id].append(bufs["audio_pcm"][r_i, 0, :out_s].detach().cpu().clone())
+                if st_s == 1:
+                    next_active.append((s_id, g_id))
+            # Non-participating slot 2 must always report 0 output samples.
+            assert int(bufs["completion_records"][f_bit, 2, 7].item()) == 0
+            active_slots = next_active
+            step_seq += 1
+            assert step_seq < 400
+
+        assert torch.equal(torch.cat(concurrent_chunks[0], dim=0), wav_heart_1x)
+        assert torch.equal(torch.cat(concurrent_chunks[1], dim=0), wav_fenrir_1x)
 
         # Inactive row (`live_rows == 0`) performs zero mutation and emits STATUS_INACTIVE (`0`) with `0` samples.
         bufs["live_rows"].fill_(0)

@@ -10,7 +10,7 @@ run offline without a CUDA runtime.
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -46,14 +46,17 @@ EOS_TOKEN_ID = 8
 MAX_PHONEME_TOKENS = 510
 MAX_MODEL_TOKENS = 512  # [0, *phonemes[:510], 0]
 PREFILL_CHUNK_TOKENS = 512
-MAX_MEL_FRAMES = 1_200  # 30.0 s @ 40 Hz = 720,000 samples (300 chunks of 100 ms)
+MAX_MEL_FRAMES = 2_400  # 60.0 s @ 40 Hz = 1,440,000 samples per acoustic pass (600 chunks of 100 ms)
 MAX_WAVEFORM_SAMPLES = MAX_MEL_FRAMES * SAMPLES_PER_MEL_FRAME
+MAX_TOTAL_WAVEFORM_SAMPLES = 2 * MAX_WAVEFORM_SAMPLES  # 120.0 s @ 24 kHz = 2,880,000 samples per slot
 
 PAGE_TOKENS = 64
-# 1,024 tokens reserves >= 512 decode steps beyond a maximal 512-token prompt (>= 300 100 ms chunks).
-MAX_CONTEXT_TOKENS = 1_024
+# 2,560 tokens (40 pages of 64) supports multi-chunk prefill_512 prompts plus >= 1,200 100 ms decode chunks (120.0 s).
+MAX_CONTEXT_TOKENS = 2_560
 MAX_REF_AUDIO_SAMPLES = SAMPLE_RATE  # 1.0 s @ 24 kHz marker/reference audio window
-DEFAULT_FEATURE_SLOTS = 8
+DEFAULT_FEATURE_SLOTS = 64
+DEFAULT_MAX_CONCURRENCY = 8
+MAX_CONCURRENCY_LIMIT = 32
 
 SPEED_DEFAULT = 1.0
 SPEED_MIN = 0.5
@@ -223,11 +226,17 @@ _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 
 @dataclass(frozen=True)
 class KokoroParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Kokoro-82M 24 kHz TTS cores."""
+    """Preparation parameters for single-GPU multi-stream Kokoro-82M 24 kHz TTS cores."""
 
-    max_concurrency: int = 1
-    max_concurrency_limit: int = 1
-    prefill_chunk: int = PREFILL_CHUNK_TOKENS
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
     quantization: str = param(
         "bf16",
         flag="--quantization",
@@ -238,6 +247,10 @@ class KokoroParameters(RecipeParameters):
     )
 
     def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"Kokoro-82M max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
         if self.quantization not in _VALID_QUANTIZATIONS:
             raise ValueError(
                 f"unsupported Kokoro quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
@@ -276,6 +289,7 @@ def prepare(
         PreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),
@@ -317,8 +331,9 @@ RECIPE = Recipe(
     ranks=MappingProxyType(
         {
             1: RankCosts(
-                state_row_bytes=3 * 1024 * 1024,
+                state_row_bytes=12 * 1024 * 1024,
                 page_bytes=1024,
+                graph_bytes=768 * 1024 * 1024,
             )
         }
     ),

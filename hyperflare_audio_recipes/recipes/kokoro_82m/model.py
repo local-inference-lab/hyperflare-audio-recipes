@@ -1015,7 +1015,7 @@ class PreparedKokoroModel(nn.Module):
         cfg: KokoroConfig,
         *,
         num_voices: int,
-        max_mel_frames: int = 1_200,
+        max_mel_frames: int = 2_400,
     ) -> None:
         super().__init__()
         self.cfg = cfg
