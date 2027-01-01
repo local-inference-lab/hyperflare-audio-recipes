@@ -151,6 +151,27 @@ class MoshiSwiGLU(nn.Module):
         return self.linear_out(gated)
 
 
+def _resolve_slot_mapping(
+    slots: torch.Tensor | None,
+    active_mask: torch.Tensor,
+    num_slots: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Map `[B]` batch rows onto `[S]` physical state slots without duplicate-slot clobbering."""
+    bsz = active_mask.shape[0]
+    device = active_mask.device
+    if slots is None:
+        if bsz != num_slots:
+            raise ValueError(f"slots is required when batch size {bsz} != state capacity {num_slots}")
+        s_ids = torch.arange(num_slots, device=device, dtype=torch.int64)
+        return s_ids, active_mask, s_ids
+    s_ids = slots.to(torch.int64).clamp(0, num_slots - 1)
+    slot_arange = torch.arange(num_slots, device=device, dtype=torch.int64)
+    match_bs = active_mask.unsqueeze(1) & (s_ids.unsqueeze(1) == slot_arange.unsqueeze(0))
+    slot_active = match_bs.to(torch.int64).sum(dim=0) == 1
+    slot_row_idx = match_bs.to(torch.int64).argmax(dim=0)
+    return s_ids, slot_active, slot_row_idx
+
+
 class MoshiTemporalLayer(nn.Module):
     """Single 4,096-dim causal RoPE Temporal Transformer layer with ring KV cache."""
 
@@ -181,6 +202,10 @@ class MoshiTemporalLayer(nn.Module):
         kv_cache: torch.Tensor,
         end_offset: torch.Tensor,
         active_mask: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         capacity = kv_cache.shape[3]
@@ -194,12 +219,31 @@ class MoshiTemporalLayer(nn.Module):
 
         t_idx = torch.arange(seq_len, device=x.device, dtype=torch.int64).view(1, seq_len)
         write_slots = (end_offset.view(bsz, 1) + t_idx) % capacity
-        scatter_idx = write_slots.view(bsz, 1, seq_len, 1).expand(bsz, self.num_heads, seq_len, self.head_dim)
-        mask_kv = active_mask.view(bsz, 1, 1, 1)
-        old_k = kv_cache[0].gather(2, scatter_idx)
-        old_v = kv_cache[1].gather(2, scatter_idx)
-        kv_cache[0].scatter_(2, scatter_idx, torch.where(mask_kv, k, old_k))
-        kv_cache[1].scatter_(2, scatter_idx, torch.where(mask_kv, v, old_v))
+        if slots is None:
+            scatter_idx = write_slots.view(bsz, 1, seq_len, 1).expand(bsz, self.num_heads, seq_len, self.head_dim)
+            mask_kv = active_mask.view(bsz, 1, 1, 1)
+            old_k = kv_cache[0].gather(2, scatter_idx)
+            old_v = kv_cache[1].gather(2, scatter_idx)
+            kv_cache[0].scatter_(2, scatter_idx, torch.where(mask_kv, k, old_k))
+            kv_cache[1].scatter_(2, scatter_idx, torch.where(mask_kv, v, old_v))
+            k_attn = kv_cache[0]
+            v_attn = kv_cache[1]
+        else:
+            assert slot_active is not None and slot_row_idx is not None
+            num_slots = kv_cache.shape[1]
+            ws_slot = write_slots.index_select(0, slot_row_idx)
+            scatter_idx = ws_slot.view(num_slots, 1, seq_len, 1).expand(
+                num_slots, self.num_heads, seq_len, self.head_dim
+            )
+            k_slot = k.index_select(0, slot_row_idx)
+            v_slot = v.index_select(0, slot_row_idx)
+            mask_kv = slot_active.view(num_slots, 1, 1, 1)
+            old_k = kv_cache[0].gather(2, scatter_idx)
+            old_v = kv_cache[1].gather(2, scatter_idx)
+            kv_cache[0].scatter_(2, scatter_idx, torch.where(mask_kv, k_slot, old_k))
+            kv_cache[1].scatter_(2, scatter_idx, torch.where(mask_kv, v_slot, old_v))
+            k_attn = kv_cache[0].index_select(0, slots)
+            v_attn = kv_cache[1].index_select(0, slots)
 
         new_end = end_offset + seq_len
         cap_idx = torch.arange(capacity, device=x.device, dtype=torch.int64).view(1, capacity)
@@ -212,7 +256,7 @@ class MoshiTemporalLayer(nn.Module):
         pos_q = end_offset.view(bsz, 1, 1) + t_idx.view(1, seq_len, 1)
         diff = pos_q - pos_k.unsqueeze(1)
         attn_mask = (pos_k.unsqueeze(1) >= 0) & (diff >= 0) & (diff < self.context)
-        attn_out = F.scaled_dot_product_attention(q, kv_cache[0], kv_cache[1], attn_mask=attn_mask.unsqueeze(1))
+        attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_mask.unsqueeze(1))
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.dim)
         x = x + self.out_proj(attn_out)
         return x + self.gating(self.norm2(x))
@@ -253,11 +297,11 @@ class MoshiDepFormerLayer(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
 
-        kv_scratch[0, :, :, step_idx : step_idx + 1, :] = k
-        kv_scratch[1, :, :, step_idx : step_idx + 1, :] = v
+        kv_scratch[0, :bsz, :, step_idx : step_idx + 1, :] = k
+        kv_scratch[1, :bsz, :, step_idx : step_idx + 1, :] = v
 
-        k_valid = kv_scratch[0, :, :, : step_idx + 1, :]
-        v_valid = kv_scratch[1, :, :, : step_idx + 1, :]
+        k_valid = kv_scratch[0, :bsz, :, : step_idx + 1, :]
+        v_valid = kv_scratch[1, :bsz, :, : step_idx + 1, :]
         attn_out = F.scaled_dot_product_attention(q, k_valid, v_valid)
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, self.dim)
         x = x + self.out_projs[step_idx](attn_out)
@@ -593,13 +637,26 @@ class PreparedMoshiLM(nn.Module):
         sequence_tokens: torch.Tensor,
         state: MoshiLMState,
         active_mask: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run `T` causal Temporal steps in parallel on `[B, 17, T]` tokens -> `[B, T, D]` pre-norm output."""
+        s_ids, slot_active, slot_row_idx = _resolve_slot_mapping(slots, active_mask, state.offsets.shape[0])
+        batch_offsets = state.offsets if slots is None else state.offsets.index_select(0, s_ids)
+        eff_active = active_mask if slots is None else (active_mask & slot_active.index_select(0, s_ids))
         x = self.text_emb(sequence_tokens[:, 0])
         for cb_idx in range(self.cfg.n_q):
             x = x + self.emb[cb_idx](sequence_tokens[:, cb_idx + 1])
         for l_idx, layer in enumerate(self.layers):
-            x = layer.forward_stream(x, state.temporal_kv[l_idx], state.offsets, active_mask)
+            x = layer.forward_stream(
+                x,
+                state.temporal_kv[l_idx],
+                batch_offsets,
+                eff_active,
+                slots=None if slots is None else s_ids,
+                slot_active=slot_active,
+                slot_row_idx=slot_row_idx,
+            )
         return self.out_norm(x)
 
     def forward_temporal_step(
@@ -607,9 +664,11 @@ class PreparedMoshiLM(nn.Module):
         sequence_tokens: torch.Tensor,
         state: MoshiLMState,
         active_mask: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run 1 Temporal step on `[B, 17, 1]` delayed tokens -> `(transformer_out [B, 1, D], text_logits [B, V])`."""
-        h = self.forward_temporal_sequence(sequence_tokens, state, active_mask)
+        h = self.forward_temporal_sequence(sequence_tokens, state, active_mask, slots=slots)
         text_logits = self.text_linear(h[:, 0, :])
         return h, text_logits
 
@@ -649,21 +708,31 @@ class PreparedMoshiLM(nn.Module):
         user_codes: torch.Tensor,
         state: MoshiLMState,
         active_mask: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Write `user_codes` (`[B, 8, 1]`) into `delay_cache` and gather `[B, 17, 1]` delayed Temporal input."""
-        bsz = user_codes.shape[0]
+        bsz = active_mask.shape[0]
+        codes_b = user_codes.expand(bsz, -1, -1) if user_codes.shape[0] == 1 and bsz > 1 else user_codes
+        num_slots = state.offsets.shape[0]
+        s_ids, slot_active, slot_row_idx = _resolve_slot_mapping(slots, active_mask, num_slots)
+        eff_active = active_mask if slots is None else (active_mask & slot_active.index_select(0, s_ids))
+
         ct = state.delay_cache.shape[2]
         dep_q = self.cfg.dep_q
         user_delays = self.delays_tensor[dep_q + 1 :]
         write_pos = (state.offsets[:, None, None] + user_delays[None, :, None]) % ct
         user_slice = state.delay_cache[:, dep_q + 1 :, :]
         old_user = user_slice.gather(2, write_pos)
-        new_user = torch.where(active_mask[:, None, None], user_codes[:, :8, :], old_user)
+        codes_by_slot = codes_b[:, :8, :] if slots is None else codes_b[:, :8, :].index_select(0, slot_row_idx)
+        new_user = torch.where(slot_active[:, None, None], codes_by_slot, old_user)
         user_slice.scatter_(2, write_pos, new_user)
 
-        is_init = (state.offsets[:, None, None] <= self.delays_tensor[None, :, None]) | (~active_mask[:, None, None])
-        read_pos = (state.offsets % ct)[:, None, None].expand(bsz, 1 + self.cfg.n_q, 1)
-        delayed_in = state.delay_cache.gather(2, read_pos)
+        batch_offsets = state.offsets if slots is None else state.offsets.index_select(0, s_ids)
+        batch_delay = state.delay_cache if slots is None else state.delay_cache.index_select(0, s_ids)
+        is_init = (batch_offsets[:, None, None] <= self.delays_tensor[None, :, None]) | (~eff_active[:, None, None])
+        read_pos = (batch_offsets % ct)[:, None, None].expand(bsz, 1 + self.cfg.n_q, 1)
+        delayed_in = batch_delay.gather(2, read_pos)
         return torch.where(is_init, self.initial_tokens.expand(bsz, -1, -1), delayed_in)
 
     def commit_and_undelay(
@@ -672,34 +741,47 @@ class PreparedMoshiLM(nn.Module):
         audio_tokens: torch.Tensor,
         state: MoshiLMState,
         active_mask: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Advance `offsets`, write generated `(text_token, audio_tokens)` to `delay_cache`, and gather undelayed output."""
-        bsz = text_token.shape[0]
+        num_slots = state.offsets.shape[0]
+        s_ids, slot_active, slot_row_idx = _resolve_slot_mapping(slots, active_mask, num_slots)
+        eff_active = active_mask if slots is None else (active_mask & slot_active.index_select(0, s_ids))
         ct = state.delay_cache.shape[2]
         dep_q = self.cfg.dep_q
 
-        new_offsets = torch.where(active_mask, state.offsets + 1, state.offsets)
+        new_offsets = torch.where(slot_active, state.offsets + 1, state.offsets)
         state.offsets.copy_(new_offsets)
+
+        txt_by_slot = text_token if slots is None else text_token.index_select(0, slot_row_idx)
+        aud_by_slot = audio_tokens if slots is None else audio_tokens.index_select(0, slot_row_idx)
 
         commit_pos = (state.offsets % ct)[:, None, None]
         old_txt = state.delay_cache[:, :1, :].gather(2, commit_pos)
         state.delay_cache[:, :1, :].scatter_(
             2,
             commit_pos,
-            torch.where(active_mask[:, None, None], text_token[:, None, None], old_txt),
+            torch.where(slot_active[:, None, None], txt_by_slot[:, None, None], old_txt),
         )
-        commit_audio_pos = commit_pos.expand(bsz, dep_q, 1)
+        commit_audio_pos = commit_pos.expand(num_slots, dep_q, 1)
         old_aud = state.delay_cache[:, 1 : dep_q + 1, :].gather(2, commit_audio_pos)
         state.delay_cache[:, 1 : dep_q + 1, :].scatter_(
             2,
             commit_audio_pos,
-            torch.where(active_mask[:, None, None], audio_tokens.unsqueeze(-1), old_aud),
+            torch.where(slot_active[:, None, None], aud_by_slot.unsqueeze(-1), old_aud),
         )
 
+        batch_offsets = state.offsets if slots is None else state.offsets.index_select(0, s_ids)
+        batch_gen_delay = (
+            state.delay_cache[:, : dep_q + 1, :]
+            if slots is None
+            else state.delay_cache[:, : dep_q + 1, :].index_select(0, s_ids)
+        )
         gen_delays = self.delays_tensor[: dep_q + 1]
-        out_idx = (state.offsets[:, None, None] - self.max_delay + gen_delays[None, :, None]) % ct
-        out = state.delay_cache[:, : dep_q + 1, :].gather(2, out_idx)
-        ready_mask = (state.offsets > self.max_delay) & active_mask
+        out_idx = (batch_offsets[:, None, None] - self.max_delay + gen_delays[None, :, None]) % ct
+        out = batch_gen_delay.gather(2, out_idx)
+        ready_mask = (batch_offsets > self.max_delay) & eff_active
         out = torch.where(
             ready_mask[:, None, None],
             out,
@@ -713,6 +795,7 @@ class PreparedMoshiLM(nn.Module):
         state: MoshiLMState,
         *,
         active_mask: torch.Tensor | None = None,
+        slots: torch.Tensor | None = None,
         use_sampling: bool = False,
         temp_text: float = 0.7,
         top_k_text: int = 25,
@@ -724,8 +807,8 @@ class PreparedMoshiLM(nn.Module):
         if active_mask is None:
             active_mask = torch.ones((bsz,), device=user_codes.device, dtype=torch.bool)
 
-        delayed_in = self.prepare_step_input(user_codes, state, active_mask)
-        transformer_out, text_logits = self.forward_temporal_step(delayed_in, state, active_mask)
+        delayed_in = self.prepare_step_input(user_codes, state, active_mask, slots=slots)
+        transformer_out, text_logits = self.forward_temporal_step(delayed_in, state, active_mask, slots=slots)
         text_token = greedy_or_topk_sample(
             text_logits.float(),
             use_sampling=use_sampling,
@@ -743,7 +826,7 @@ class PreparedMoshiLM(nn.Module):
                 top_k=top_k_audio,
             ),
         )
-        return self.commit_and_undelay(text_token, audio_tokens, state, active_mask)
+        return self.commit_and_undelay(text_token, audio_tokens, state, active_mask, slots=slots)
 
     def load_weights(self, safetensors_path: str | Path) -> None:
         """Load Moshi LM BF16 weights into an existing CPU/GPU module instance."""

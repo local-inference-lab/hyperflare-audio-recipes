@@ -352,6 +352,58 @@ class MimiStreamState:
         self.dec_tr_offset.copy_(torch.where(m1, torch.zeros_like(self.dec_tr_offset), self.dec_tr_offset))
         self.downsample_first.copy_(torch.where(m1, torch.ones_like(self.downsample_first), self.downsample_first))
 
+    def gather(self, slots: torch.Tensor) -> MimiStreamState:
+        """Gather `[B, ...]` streaming state rows for `slots` (`[B]` int64 physical slot IDs)."""
+        s_ids = slots.to(torch.int64).clamp(0, self.dec_tr_offset.shape[0] - 1)
+        return MimiStreamState(
+            enc_conv_prevs=[buf.index_select(0, s_ids) for buf in self.enc_conv_prevs],
+            enc_res_prevs=[buf.index_select(0, s_ids) for buf in self.enc_res_prevs],
+            enc_tr_kv=self.enc_tr_kv.index_select(2, s_ids),
+            enc_tr_offset=self.enc_tr_offset.index_select(0, s_ids),
+            downsample_prev=self.downsample_prev.index_select(0, s_ids),
+            downsample_first=self.downsample_first.index_select(0, s_ids),
+            upsample_partial=self.upsample_partial.index_select(0, s_ids),
+            dec_tr_kv=self.dec_tr_kv.index_select(2, s_ids),
+            dec_tr_offset=self.dec_tr_offset.index_select(0, s_ids),
+            dec_init_prev=self.dec_init_prev.index_select(0, s_ids),
+            dec_convtr_partials=[buf.index_select(0, s_ids) for buf in self.dec_convtr_partials],
+            dec_res_prevs=[buf.index_select(0, s_ids) for buf in self.dec_res_prevs],
+            dec_final_prev=self.dec_final_prev.index_select(0, s_ids),
+        )
+
+    def scatter_(
+        self,
+        batch_state: MimiStreamState,
+        slot_active: torch.Tensor,
+        slot_row_idx: torch.Tensor,
+    ) -> None:
+        """Commit `[B, ...]` `batch_state` rows into physical slots where `slot_active` (`[S]` bool) is true."""
+        m1 = slot_active
+        m3 = slot_active.view(-1, 1, 1)
+        m_kv = slot_active.view(1, 1, -1, 1, 1, 1)
+        for dst, src in (
+            *zip(self.enc_conv_prevs, batch_state.enc_conv_prevs, strict=True),
+            *zip(self.enc_res_prevs, batch_state.enc_res_prevs, strict=True),
+            (self.downsample_prev, batch_state.downsample_prev),
+            (self.upsample_partial, batch_state.upsample_partial),
+            (self.dec_init_prev, batch_state.dec_init_prev),
+            *zip(self.dec_convtr_partials, batch_state.dec_convtr_partials, strict=True),
+            *zip(self.dec_res_prevs, batch_state.dec_res_prevs, strict=True),
+            (self.dec_final_prev, batch_state.dec_final_prev),
+        ):
+            dst.copy_(torch.where(m3, src.index_select(0, slot_row_idx), dst))
+        self.enc_tr_kv.copy_(torch.where(m_kv, batch_state.enc_tr_kv.index_select(2, slot_row_idx), self.enc_tr_kv))
+        self.dec_tr_kv.copy_(torch.where(m_kv, batch_state.dec_tr_kv.index_select(2, slot_row_idx), self.dec_tr_kv))
+        self.enc_tr_offset.copy_(
+            torch.where(m1, batch_state.enc_tr_offset.index_select(0, slot_row_idx), self.enc_tr_offset)
+        )
+        self.dec_tr_offset.copy_(
+            torch.where(m1, batch_state.dec_tr_offset.index_select(0, slot_row_idx), self.dec_tr_offset)
+        )
+        self.downsample_first.copy_(
+            torch.where(m1, batch_state.downsample_first.index_select(0, slot_row_idx), self.downsample_first)
+        )
+
 
 class PreparedMimiCodec(nn.Module):
     """CUDA-graph-capturable streaming Mimi 24 kHz 12.5 Hz encoder and decoder."""
@@ -442,6 +494,8 @@ class PreparedMimiCodec(nn.Module):
         pcm: torch.Tensor,
         state: MimiStreamState,
         active_mask: torch.Tensor | None = None,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode `[B, 1, N * 1920]` 24 kHz PCM into `[B, 8, N]` int64 Mimi codes."""
         bsz, channels, samples = pcm.shape
@@ -450,24 +504,39 @@ class PreparedMimiCodec(nn.Module):
         if active_mask is None:
             active_mask = torch.ones((bsz,), device=pcm.device, dtype=torch.bool)
 
-        h = self.enc_init.forward_stream(pcm, state.enc_conv_prevs[0], None, active_mask)
+        if slots is not None:
+            num_slots = state.enc_tr_offset.shape[0]
+            s_ids = slots.to(torch.int64).clamp(0, num_slots - 1)
+            slot_arange = torch.arange(num_slots, device=pcm.device, dtype=torch.int64)
+            match_bs = active_mask.unsqueeze(1) & (s_ids.unsqueeze(1) == slot_arange.unsqueeze(0))
+            slot_active = match_bs.to(torch.int64).sum(dim=0) == 1
+            slot_row_idx = match_bs.to(torch.int64).argmax(dim=0)
+            eff_active = active_mask & slot_active.index_select(0, s_ids)
+            work_state = state.gather(s_ids)
+        else:
+            eff_active = active_mask
+            work_state = state
+
+        h = self.enc_init.forward_stream(pcm, work_state.enc_conv_prevs[0], None, eff_active)
         for idx, (res_blk, down_conv) in enumerate(zip(self.enc_res, self.enc_down)):
-            h = res_blk.forward_stream(h, state.enc_res_prevs[idx], active_mask)
+            h = res_blk.forward_stream(h, work_state.enc_res_prevs[idx], eff_active)
             h = F.elu(h, alpha=1.0)
-            h = down_conv.forward_stream(h, state.enc_conv_prevs[idx + 1], None, active_mask)
+            h = down_conv.forward_stream(h, work_state.enc_conv_prevs[idx + 1], None, eff_active)
         h = F.elu(h, alpha=1.0)
-        h = self.enc_final.forward_stream(h, state.enc_conv_prevs[-1], None, active_mask)
+        h = self.enc_final.forward_stream(h, work_state.enc_conv_prevs[-1], None, eff_active)
 
         # Transformer runs in [B, T_25hz, 512] layout.
         z = h.transpose(1, 2).contiguous()
         step_25hz = z.shape[1]
         for layer_idx, layer in enumerate(self.enc_transformer):
-            z = layer.forward_stream(z, state.enc_tr_kv[layer_idx], state.enc_tr_offset, active_mask)
-        state.enc_tr_offset.copy_(
-            torch.where(active_mask, state.enc_tr_offset + step_25hz, state.enc_tr_offset)
+            z = layer.forward_stream(z, work_state.enc_tr_kv[layer_idx], work_state.enc_tr_offset, eff_active)
+        work_state.enc_tr_offset.copy_(
+            torch.where(eff_active, work_state.enc_tr_offset + step_25hz, work_state.enc_tr_offset)
         )
         h = z.transpose(1, 2).contiguous()
-        h = self.downsample.forward_stream(h, state.downsample_prev, state.downsample_first, active_mask)
+        h = self.downsample.forward_stream(h, work_state.downsample_prev, work_state.downsample_first, eff_active)
+        if slots is not None:
+            state.scatter_(work_state, slot_active, slot_row_idx)
         return self.quantizer.encode(h)
 
     def decode_step(
@@ -475,6 +544,8 @@ class PreparedMimiCodec(nn.Module):
         codes: torch.Tensor,
         state: MimiStreamState,
         active_mask: torch.Tensor | None = None,
+        *,
+        slots: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode `[B, 8, N]` Mimi codes into `[B, 1, N * 1920]` 24 kHz float32 PCM."""
         bsz, num_q, frames = codes.shape
@@ -483,25 +554,41 @@ class PreparedMimiCodec(nn.Module):
         if active_mask is None:
             active_mask = torch.ones((bsz,), device=codes.device, dtype=torch.bool)
 
+        if slots is not None:
+            num_slots = state.dec_tr_offset.shape[0]
+            s_ids = slots.to(torch.int64).clamp(0, num_slots - 1)
+            slot_arange = torch.arange(num_slots, device=codes.device, dtype=torch.int64)
+            match_bs = active_mask.unsqueeze(1) & (s_ids.unsqueeze(1) == slot_arange.unsqueeze(0))
+            slot_active = match_bs.to(torch.int64).sum(dim=0) == 1
+            slot_row_idx = match_bs.to(torch.int64).argmax(dim=0)
+            eff_active = active_mask & slot_active.index_select(0, s_ids)
+            work_state = state.gather(s_ids)
+        else:
+            eff_active = active_mask
+            work_state = state
+
         h = self.quantizer.decode(codes)
-        h = self.upsample.forward_stream(h, state.upsample_partial, active_mask)
+        h = self.upsample.forward_stream(h, work_state.upsample_partial, eff_active)
 
         z = h.transpose(1, 2).contiguous()
         step_25hz = z.shape[1]
         for layer_idx, layer in enumerate(self.dec_transformer):
-            z = layer.forward_stream(z, state.dec_tr_kv[layer_idx], state.dec_tr_offset, active_mask)
-        state.dec_tr_offset.copy_(
-            torch.where(active_mask, state.dec_tr_offset + step_25hz, state.dec_tr_offset)
+            z = layer.forward_stream(z, work_state.dec_tr_kv[layer_idx], work_state.dec_tr_offset, eff_active)
+        work_state.dec_tr_offset.copy_(
+            torch.where(eff_active, work_state.dec_tr_offset + step_25hz, work_state.dec_tr_offset)
         )
         h = z.transpose(1, 2).contiguous()
 
-        h = self.dec_init.forward_stream(h, state.dec_init_prev, None, active_mask)
+        h = self.dec_init.forward_stream(h, work_state.dec_init_prev, None, eff_active)
         for idx, (up_conv, res_blk) in enumerate(zip(self.dec_up, self.dec_res)):
             h = F.elu(h, alpha=1.0)
-            h = up_conv.forward_stream(h, state.dec_convtr_partials[idx], active_mask)
-            h = res_blk.forward_stream(h, state.dec_res_prevs[idx], active_mask)
+            h = up_conv.forward_stream(h, work_state.dec_convtr_partials[idx], eff_active)
+            h = res_blk.forward_stream(h, work_state.dec_res_prevs[idx], eff_active)
         h = F.elu(h, alpha=1.0)
-        return self.dec_final.forward_stream(h, state.dec_final_prev, None, active_mask)
+        pcm = self.dec_final.forward_stream(h, work_state.dec_final_prev, None, eff_active)
+        if slots is not None:
+            state.scatter_(work_state, slot_active, slot_row_idx)
+        return pcm
 
     def load_weights(self, safetensors_path: str | Path) -> None:
         """Load Mimi weights from `tokenizer-e351c8d8-checkpoint125.safetensors`, dropping codebooks 8..31."""
