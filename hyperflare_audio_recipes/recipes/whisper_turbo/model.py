@@ -393,13 +393,16 @@ class WhisperTextDecoder(nn.Module):
         pos_cursor: torch.Tensor,
         query_len: torch.Tensor,
         *,
+        slot: torch.Tensor | None = None,
         active: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run static `[1, prefill_seq_len]` causal prefill against pre-projected `cross_k_slot` and `cross_v_slot`."""
+        """Run static `[1, prefill_seq_len]` causal prefill for `slot` against pre-projected `cross_k_slot` and `cross_v_slot`."""
         seq_len = self.prefill_seq_len
         d_model = self.cfg.d_model
         q_idx = self.prefill_seq_arange
-        pos = pos_cursor[0:1] + q_idx
+        s_idx = torch.zeros((1,), device=seq_tokens.device, dtype=torch.int64) if slot is None else slot.view(1).long()
+        base_pos = pos_cursor.index_select(0, s_idx)
+        pos = base_pos + q_idx
         valid_q = q_idx < query_len[0:1]
         write_valid = valid_q if active is None else (valid_q & active)
         # Route padded or inactive positions to sacrificial slot `max_ctx` so active KV positions stay clean.
@@ -410,7 +413,7 @@ class WhisperTextDecoder(nn.Module):
 
         kv_idx = self.kv_arange.unsqueeze(0)
         q_abs = pos.unsqueeze(1)
-        max_valid_pos = (pos_cursor[0:1] + query_len[0:1] - 1).clamp(0, self.max_ctx - 1)
+        max_valid_pos = (base_pos + query_len[0:1] - 1).clamp(0, self.max_ctx - 1)
         attn_mask = (kv_idx <= q_abs) & (kv_idx <= max_valid_pos.unsqueeze(1))
         fallback_row = kv_idx == 0
         attn_mask = torch.where(valid_q.unsqueeze(1), attn_mask, fallback_row).view(1, 1, seq_len, self.max_ctx)
@@ -419,10 +422,14 @@ class WhisperTextDecoder(nn.Module):
             h_sa = layer.self_attn_layer_norm(x)
             q_sa = layer.self_attn.project_q(h_sa)
             k_sa, v_sa = layer.self_attn.project_kv(h_sa)
-            self_kv_k[i, 0].index_copy_(1, write_pos, k_sa[0])
-            self_kv_v[i, 0].index_copy_(1, write_pos, v_sa[0])
-            k_all = self_kv_k[i, :, :, : self.max_ctx, :]
-            v_all = self_kv_v[i, :, :, : self.max_ctx, :]
+            k_slot = self_kv_k[i].index_select(0, s_idx)[0].clone()
+            v_slot = self_kv_v[i].index_select(0, s_idx)[0].clone()
+            k_slot.index_copy_(1, write_pos, k_sa[0])
+            v_slot.index_copy_(1, write_pos, v_sa[0])
+            self_kv_k[i].index_copy_(0, s_idx, k_slot.unsqueeze(0))
+            self_kv_v[i].index_copy_(0, s_idx, v_slot.unsqueeze(0))
+            k_all = k_slot[:, : self.max_ctx, :].unsqueeze(0)
+            v_all = v_slot[:, : self.max_ctx, :].unsqueeze(0)
             sa_out = F.scaled_dot_product_attention(q_sa, k_all, v_all, attn_mask=attn_mask, scale=1.0)
             sa_out = sa_out.transpose(1, 2).contiguous().view(1, seq_len, d_model)
             x = x + layer.self_attn.out_proj(sa_out)
@@ -454,37 +461,61 @@ class WhisperTextDecoder(nn.Module):
         cross_v_slot: torch.Tensor,
         pos_cursor: torch.Tensor,
         *,
+        slots: torch.Tensor | None = None,
+        slot_active: torch.Tensor | None = None,
+        slot_row_idx: torch.Tensor | None = None,
         active: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run a 1-token autoregressive decode step at `pos_cursor`."""
+        """Run a batched `[B, 1]` autoregressive decode step across `B` active streams."""
         d_model = self.cfg.d_model
-        pos = pos_cursor[0:1].clamp(0, self.max_ctx - 1)
-        write_pos = pos if active is None else torch.where(active, pos, torch.full_like(pos, self.max_ctx))
-        pos_emb_idx = pos.clamp(0, self.cfg.max_target_positions - 1)
-        x = (self.embed_tokens(token_id) + self.embed_positions(pos_emb_idx)).view(1, 1, d_model)
-        attn_mask = (self.kv_arange <= pos).view(1, 1, 1, self.max_ctx)
+        bsz = token_id.numel()
+        tok = token_id.view(bsz)
+        s_ids = torch.zeros((bsz,), device=tok.device, dtype=torch.int64) if slots is None else slots.view(bsz).long()
+        if pos_cursor.numel() == bsz:
+            pos_b = pos_cursor.view(bsz).clamp(0, self.max_ctx - 1)
+        else:
+            pos_b = pos_cursor.index_select(0, s_ids).clamp(0, self.max_ctx - 1)
+        act_b = None if active is None else active.view(bsz)
+        write_pos = pos_b if act_b is None else torch.where(act_b, pos_b, torch.full_like(pos_b, self.max_ctx))
+        pos_emb_idx = pos_b.clamp(0, self.cfg.max_target_positions - 1)
+        x = (self.embed_tokens(tok) + self.embed_positions(pos_emb_idx)).view(bsz, 1, d_model)
+        attn_mask = (self.kv_arange.unsqueeze(0) <= pos_b.unsqueeze(1)).view(bsz, 1, 1, self.max_ctx)
+
+        ck_b = cross_k_slot.unsqueeze(0) if cross_k_slot.ndim == 4 else cross_k_slot
+        cv_b = cross_v_slot.unsqueeze(0) if cross_v_slot.ndim == 4 else cross_v_slot
+        rec_slots = self_kv_k.shape[1]
 
         for i, layer in enumerate(self.layers):
             h_sa = layer.self_attn_layer_norm(x)
             q_sa = layer.self_attn.project_q(h_sa)
             k_sa, v_sa = layer.self_attn.project_kv(h_sa)
-            self_kv_k[i, 0].index_copy_(1, write_pos, k_sa[0])
-            self_kv_v[i, 0].index_copy_(1, write_pos, v_sa[0])
-            k_all = self_kv_k[i, :, :, : self.max_ctx, :]
-            v_all = self_kv_v[i, :, :, : self.max_ctx, :]
+            k_batch = self_kv_k[i].index_select(0, s_ids)
+            v_batch = self_kv_v[i].index_select(0, s_ids)
+            wp_idx = write_pos.view(bsz, 1, 1, 1).expand(bsz, k_batch.shape[1], 1, k_batch.shape[3])
+            k_batch = k_batch.scatter(2, wp_idx, k_sa)
+            v_batch = v_batch.scatter(2, wp_idx, v_sa)
+            if slot_active is not None and slot_row_idx is not None:
+                m4 = slot_active.view(rec_slots, 1, 1, 1)
+                self_kv_k[i].copy_(torch.where(m4, k_batch.index_select(0, slot_row_idx), self_kv_k[i]))
+                self_kv_v[i].copy_(torch.where(m4, v_batch.index_select(0, slot_row_idx), self_kv_v[i]))
+            else:
+                self_kv_k[i].index_copy_(0, s_ids, k_batch)
+                self_kv_v[i].index_copy_(0, s_ids, v_batch)
+            k_all = k_batch[:, :, : self.max_ctx, :]
+            v_all = v_batch[:, :, : self.max_ctx, :]
             sa_out = F.scaled_dot_product_attention(q_sa, k_all, v_all, attn_mask=attn_mask, scale=1.0)
-            sa_out = sa_out.transpose(1, 2).contiguous().view(1, 1, d_model)
+            sa_out = sa_out.transpose(1, 2).contiguous().view(bsz, 1, d_model)
             x = x + layer.self_attn.out_proj(sa_out)
 
             h_ca = layer.encoder_attn_layer_norm(x)
             q_ca = layer.encoder_attn.project_q(h_ca)
             ca_out = F.scaled_dot_product_attention(
                 q_ca,
-                cross_k_slot[i : i + 1],
-                cross_v_slot[i : i + 1],
+                ck_b[:, i],
+                cv_b[:, i],
                 scale=1.0,
             )
-            ca_out = ca_out.transpose(1, 2).contiguous().view(1, 1, d_model)
+            ca_out = ca_out.transpose(1, 2).contiguous().view(bsz, 1, d_model)
             x = x + layer.encoder_attn.out_proj(ca_out)
 
             x = x + layer.fc2(F.gelu(layer.fc1(layer.final_layer_norm(x))))

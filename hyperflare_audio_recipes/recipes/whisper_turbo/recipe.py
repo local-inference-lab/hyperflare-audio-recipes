@@ -9,7 +9,7 @@ checkpoint resolution, and memory planning run offline without a CUDA runtime.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -41,7 +41,9 @@ WHISPER_MAX_TARGET_POSITIONS = 448
 PAGE_TOKENS = 64
 MAX_CONTEXT_TOKENS = 448  # 7 * 64, matching Whisper max_target_positions
 PREFILL_CHUNK_TOKENS = 448
-DEFAULT_FEATURE_SLOTS = 1
+DEFAULT_FEATURE_SLOTS = 16
+DEFAULT_MAX_CONCURRENCY = 8
+MAX_CONCURRENCY_LIMIT = 16
 
 WHISPER_VOCAB_SIZE = 51_866
 ENDOFTEXT_TOKEN_ID = 50_257
@@ -180,13 +182,15 @@ _JINJA_ISO_MAP = (
 WHISPER_PROMPT_TEMPLATE = (
     _JINJA_ISO_MAP
     + "{%- if prompt -%}<|startofprev|> {{ prompt }}{%- endif -%}"
-    + "<|startoftranscript|>{%- if iso -%}<|{{ iso }}|>{%- endif -%}<|transcribe|><|notimestamps|>"
+    + "<|startoftranscript|>{%- if iso -%}<|{{ iso }}|>{%- endif -%}<|transcribe|>"
+    + "{%- if not timestamps -%}<|notimestamps|>{%- endif -%}"
 )
 
 WHISPER_TRANSLATION_PROMPT_TEMPLATE = (
     _JINJA_ISO_MAP
     + "{%- if prompt -%}<|startofprev|> {{ prompt }}{%- endif -%}"
-    + "<|startoftranscript|>{%- if iso -%}<|{{ iso }}|>{%- endif -%}<|translate|><|notimestamps|>"
+    + "<|startoftranscript|>{%- if iso -%}<|{{ iso }}|>{%- endif -%}<|translate|>"
+    + "{%- if not timestamps -%}<|notimestamps|>{%- endif -%}"
 )
 
 # Exact model.safetensors byte count in openai/whisper-large-v3-turbo@41f01f3fe87f28c78e2fbf8b568835947dd65ed9
@@ -200,11 +204,17 @@ _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 
 @dataclass(frozen=True)
 class WhisperTurboParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Whisper large-v3-turbo runtime cores."""
+    """Preparation parameters for single-GPU multi-stream Whisper large-v3-turbo runtime cores."""
 
-    max_concurrency: int = 1
-    max_concurrency_limit: int = 1
-    prefill_chunk: int = PREFILL_CHUNK_TOKENS
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
     quantization: str = param(
         "bf16",
         flag="--quantization",
@@ -215,6 +225,10 @@ class WhisperTurboParameters(RecipeParameters):
     )
 
     def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"Whisper max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
         if self.quantization not in _VALID_QUANTIZATIONS:
             raise ValueError(
                 f"unsupported Whisper quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
@@ -253,6 +267,7 @@ def prepare(
         PreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),

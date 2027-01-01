@@ -162,7 +162,14 @@ def test_whisper_turbo_registered_and_parameters_validate():
     assert TRANSCRIPTION_LANGUAGES[199] == "cantonese"
 
     bf16_params = WhisperTurboParameters(quantization="bf16")
-    mxfp8_params = WhisperTurboParameters(quantization="mxfp8")
+    mxfp8_params = WhisperTurboParameters(quantization="mxfp8", max_concurrency=16)
+    assert bf16_params.max_concurrency == 8
+    assert bf16_params.max_concurrency_limit == 16
+    assert mxfp8_params.max_concurrency == 16
+    with pytest.raises(ValueError, match="max_concurrency must lie in"):
+        WhisperTurboParameters(max_concurrency=0)
+    with pytest.raises(ValueError, match="max_concurrency must lie in"):
+        WhisperTurboParameters(max_concurrency=32)
     ctx_bf16 = ParameterContext(
         recipe=recipe,
         checkpoint=ckpt,
@@ -184,6 +191,110 @@ def test_whisper_turbo_registered_and_parameters_validate():
 
     with pytest.raises(ValueError, match="unsupported Whisper quantization"):
         WhisperTurboParameters(quantization="int4")
+
+
+def test_whisper_text_decoder_batched_multi_slot_prefill_and_decode_parity_on_cpu():
+    import torch
+
+    from hyperflare_audio_recipes.recipes.whisper_turbo.model import WhisperTextDecoder
+
+    torch.manual_seed(42)
+    cfg = WhisperTurboConfig(
+        vocab_size=128,
+        num_mel_bins=128,
+        d_model=64,
+        encoder_layers=2,
+        encoder_attention_heads=4,
+        encoder_ffn_dim=128,
+        decoder_layers=2,
+        decoder_attention_heads=4,
+        decoder_ffn_dim=128,
+        max_source_positions=16,
+        max_target_positions=32,
+        decoder_start_token_id=10,
+        eos_token_id=11,
+        pad_token_id=11,
+        first_language_token_id=12,
+        last_language_token_id=15,
+        suppress_tokens=(),
+        begin_suppress_tokens=(),
+    )
+    max_ctx = 32
+    prefill_len = 8
+    dec = WhisperTextDecoder(cfg, max_ctx=max_ctx, prefill_seq_len=prefill_len).eval()
+
+    enc_0 = torch.randn(1, 16, 64)
+    enc_2 = torch.randn(1, 16, 64)
+    ck_0, cv_0 = dec.project_cross_kv(enc_0)
+    ck_2, cv_2 = dec.project_cross_kv(enc_2)
+
+    # Single-stream reference runs for utterance A (4 prompt tokens) and utterance B (6 prompt tokens).
+    seq_a = torch.tensor([10, 12, 20, 21, 0, 0, 0, 0], dtype=torch.int64)
+    seq_b = torch.tensor([10, 13, 30, 31, 32, 33, 0, 0], dtype=torch.int64)
+
+    def _run_single(seq_t, q_len_val, ck_1, cv_1, step_toks):
+        sk = torch.zeros((2, 1, 4, max_ctx + 1, 16))
+        sv = torch.zeros_like(sk)
+        pc = torch.zeros(1, dtype=torch.int64)
+        p_logits = dec.prefill(seq_t, sk, sv, ck_1[0], cv_1[0], pc, torch.tensor([q_len_val]))
+        pc += q_len_val
+        outs = [p_logits[0]]
+        for t_id in step_toks:
+            d_logits = dec.decode(torch.tensor([t_id]), sk, sv, ck_1[0], cv_1[0], pc)
+            pc += 1
+            outs.append(d_logits[0])
+        return outs
+
+    ref_a = _run_single(seq_a, 4, ck_0, cv_0, [40, 41])
+    ref_b = _run_single(seq_b, 6, ck_2, cv_2, [50, 51])
+
+    # Multi-slot concurrent execution on slots 0 and 2 inside a 4-slot arena (with inactive rows pointing to slot 0).
+    record_slots = 4
+    sk_multi = torch.zeros((2, record_slots, 4, max_ctx + 1, 16))
+    sv_multi = torch.zeros_like(sk_multi)
+    pc_multi = torch.zeros(record_slots, dtype=torch.int64)
+
+    p_a = dec.prefill(
+        seq_a, sk_multi, sv_multi, ck_0[0], cv_0[0], pc_multi, torch.tensor([4]), slot=torch.tensor([0])
+    )
+    pc_multi[0] = 4
+    p_b = dec.prefill(
+        seq_b, sk_multi, sv_multi, ck_2[0], cv_2[0], pc_multi, torch.tensor([6]), slot=torch.tensor([2])
+    )
+    pc_multi[2] = 6
+    assert torch.allclose(p_a[0], ref_a[0], atol=1e-5)
+    assert torch.allclose(p_b[0], ref_b[0], atol=1e-5)
+
+    # Batched B=4 decode where rows 0 and 1 are active on slots 2 and 0, and rows 2 and 3 are inactive with slot=0!
+    slots = torch.tensor([2, 0, 0, 0], dtype=torch.int64)
+    active = torch.tensor([True, True, False, False])
+    slot_arange = torch.arange(record_slots, dtype=torch.int64)
+    match_bs = active.unsqueeze(1) & (slots.unsqueeze(1) == slot_arange.unsqueeze(0))
+    slot_active = match_bs.any(dim=0)
+    slot_row_idx = match_bs.to(torch.int64).argmax(dim=0)
+    ck_batch = torch.cat([ck_2, ck_0, ck_0, ck_0], dim=0)
+    cv_batch = torch.cat([cv_2, cv_0, cv_0, cv_0], dim=0)
+
+    for step_i, (tb, ta) in enumerate(((50, 40), (51, 41)), start=1):
+        cur_pos = pc_multi.index_select(0, slots)
+        d_batch = dec.decode(
+            torch.tensor([tb, ta, 99, 99], dtype=torch.int64),
+            sk_multi,
+            sv_multi,
+            ck_batch,
+            cv_batch,
+            cur_pos,
+            slots=slots,
+            slot_active=slot_active,
+            slot_row_idx=slot_row_idx,
+            active=active,
+        )
+        assert torch.allclose(d_batch[0], ref_b[step_i], atol=1e-5)
+        assert torch.allclose(d_batch[1], ref_a[step_i], atol=1e-5)
+        # Non-participating slot 1 and slot 3 must remain strictly zero.
+        assert float(sk_multi[:, 1].abs().max().item()) == 0.0
+        assert float(sk_multi[:, 3].abs().max().item()) == 0.0
+        pc_multi = torch.where(slot_active, pc_multi + 1, pc_multi)
 
 
 def test_whisper_turbo_transcription_frontend_contract_and_jinja_templates():
@@ -240,6 +351,29 @@ def test_whisper_turbo_transcription_frontend_contract_and_jinja_templates():
     assert (
         translate_tpl.render(language=None, prompt="Glossary")
         == "<|startofprev|> Glossary<|startoftranscript|><|translate|><|notimestamps|>"
+    )
+
+    # Explicit `timestamps=False` emits `<|notimestamps|>`, while `timestamps=True` omits it so
+    # Whisper emits native 20 ms `<|0.00|>..<|30.00|>` segment boundary tokens.
+    assert (
+        transcribe_tpl.render(language="en", prompt=None, timestamps=False)
+        == "<|startoftranscript|><|en|><|transcribe|><|notimestamps|>"
+    )
+    assert (
+        translate_tpl.render(language="fr", prompt=None, timestamps=False)
+        == "<|startoftranscript|><|fr|><|translate|><|notimestamps|>"
+    )
+    assert (
+        transcribe_tpl.render(language=None, prompt=None, timestamps=True)
+        == "<|startoftranscript|><|transcribe|>"
+    )
+    assert (
+        transcribe_tpl.render(language="Cantonese", prompt="Hyperflare Helios", timestamps=True)
+        == "<|startofprev|> Hyperflare Helios<|startoftranscript|><|yue|><|transcribe|>"
+    )
+    assert (
+        translate_tpl.render(language="French", prompt="Glossary", timestamps=True)
+        == "<|startofprev|> Glossary<|startoftranscript|><|fr|><|translate|>"
     )
 
 
@@ -713,10 +847,10 @@ def test_whisper_turbo_real_checkpoint_parity_cudagraph_and_weight_declarations(
 
     # Verify inactive-row isolation (`live_rows = 0` performs zero KV/cursor mutation and writes `STATUS_INACTIVE = 0`).
     pos_cursor_buf = next(
-        r for r in prepared_bf16.resources if isinstance(r, torch.Tensor) and r.shape == (1,) and r.dtype == torch.int64
-        and int(r.item()) > 0
+        r for r in prepared_bf16.resources if isinstance(r, torch.Tensor) and r.ndim == 1 and r.dtype == torch.int64
+        and int(r[0].item()) > 0
     )
-    saved_cursor = int(pos_cursor_buf.item())
+    saved_cursor = int(pos_cursor_buf[0].item())
     nxt_seq = int(prepared_bf16.buffers["submission_sequence"].item()) + 1
     inactive_frame = nxt_seq & 1
     prepared_bf16.buffers["live_rows"].fill_(0)
@@ -724,7 +858,7 @@ def test_whisper_turbo_real_checkpoint_parity_cudagraph_and_weight_declarations(
     prepared_bf16.buffers["submission_sequence"].fill_(nxt_seq)
     prepared_bf16.graphs["decode_1"].replay()
     torch.cuda.synchronize(device)
-    assert int(pos_cursor_buf.item()) == saved_cursor
+    assert int(pos_cursor_buf[0].item()) == saved_cursor
     assert int(prepared_bf16.buffers["completion_records"][inactive_frame, 0, 5].item()) == 0
 
     peak_bf16 = torch.cuda.max_memory_allocated(device)
