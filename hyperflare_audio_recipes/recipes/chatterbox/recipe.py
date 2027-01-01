@@ -12,7 +12,7 @@ from __future__ import annotations
 import io
 import struct
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from ignition.declaration import (
@@ -58,7 +58,9 @@ ENC_COND_SECONDS = 6
 MAX_COND_PROMPT_TOKENS = ENC_COND_SECONDS * TOKEN_RATE_HZ  # 150 tokens @ 25 Hz
 MAX_DEC_PROMPT_TOKENS = MAX_REF_AUDIO_SECONDS * TOKEN_RATE_HZ  # 250 tokens @ 25 Hz
 MAX_DEC_PROMPT_MELS = MAX_DEC_PROMPT_TOKENS * TOKEN_MEL_RATIO  # 500 frames @ 50 Hz
-DEFAULT_FEATURE_SLOTS = 4
+DEFAULT_FEATURE_SLOTS = 8
+DEFAULT_MAX_CONCURRENCY = 4
+MAX_CONCURRENCY_LIMIT = 8
 
 DEFAULT_MAX_TOKENS_PER_INPUT_TOKEN = 2
 DEFAULT_MAX_TOKENS_OFFSET = 32
@@ -135,11 +137,17 @@ _VALID_QUANTIZATIONS = ("bf16", "mxfp8")
 
 @dataclass(frozen=True)
 class ChatterboxParameters(RecipeParameters):
-    """Preparation parameters for single-GPU Chatterbox 24 kHz speech synthesis cores."""
+    """Preparation parameters for single-GPU multi-stream Chatterbox 24 kHz speech synthesis cores."""
 
-    max_concurrency: int = 1
-    max_concurrency_limit: int = 1
-    prefill_chunk: int = PREFILL_CHUNK_TOKENS
+    max_concurrency: int = field(
+        default=DEFAULT_MAX_CONCURRENCY,
+        metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
+    )
+    max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
+    prefill_chunk: int = field(
+        default=PREFILL_CHUNK_TOKENS,
+        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    )
     quantization: str = param(
         "bf16",
         flag="--quantization",
@@ -150,6 +158,10 @@ class ChatterboxParameters(RecipeParameters):
     )
 
     def __post_init__(self) -> None:
+        if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= self.max_concurrency_limit:
+            raise ValueError(
+                f"Chatterbox max_concurrency must lie in [1, {self.max_concurrency_limit}], got {self.max_concurrency!r}"
+            )
         if self.quantization not in _VALID_QUANTIZATIONS:
             raise ValueError(
                 f"unsupported Chatterbox quantization {self.quantization!r}; expected one of {_VALID_QUANTIZATIONS}"
@@ -188,6 +200,7 @@ def prepare(
         PreparationConfig(
             parameters=params,
             prefill_chunk=params.prefill_chunk,
+            max_active=params.max_concurrency,
             kernel_cache=kernel_cache,
             retain_graphs=bool(retain_graphs),
         ),

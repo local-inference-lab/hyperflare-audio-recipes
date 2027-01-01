@@ -126,8 +126,8 @@ class _EspnetRelPosMHA(nn.Module):
         self.linear_v: nn.Module = nn.Linear(n_feat, n_feat)
         self.linear_out: nn.Module = nn.Linear(n_feat, n_feat)
         self.linear_pos: nn.Module = nn.Linear(n_feat, n_feat, bias=False)
-        self.pos_bias_u = nn.Parameter(torch.empty((n_head, self.d_k)))
-        self.pos_bias_v = nn.Parameter(torch.empty((n_head, self.d_k)))
+        self.pos_bias_u = nn.Parameter(torch.zeros((n_head, self.d_k)))
+        self.pos_bias_v = nn.Parameter(torch.zeros((n_head, self.d_k)))
 
     @staticmethod
     def _rel_shift(x: Tensor) -> Tensor:
@@ -189,15 +189,24 @@ class _Upsample1D(nn.Module):
 
 
 class _UpsampleConformerEncoder(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        dim: int = 512,
+        heads: int = 8,
+        ffn_dim: int = 2048,
+        encoder_layers: int = 6,
+        up_encoder_layers: int = 4,
+    ) -> None:
         super().__init__()
-        self.embed = _LinearNoSubsampling(512, 512, max_len=FLOW_MAX_TOKENS)
-        self.after_norm = nn.LayerNorm(512, eps=1e-5)
-        self.pre_lookahead_layer = _PreLookaheadLayer(512, PRE_LOOKAHEAD_TOKENS)
-        self.encoders = nn.ModuleList([_WenetConformerLayer(512, 8, 2048) for _ in range(6)])
-        self.up_layer = _Upsample1D(512, stride=2)
-        self.up_embed = _LinearNoSubsampling(512, 512, max_len=FLOW_MAX_MELS)
-        self.up_encoders = nn.ModuleList([_WenetConformerLayer(512, 8, 2048) for _ in range(4)])
+        self.embed = _LinearNoSubsampling(dim, dim, max_len=FLOW_MAX_TOKENS)
+        self.after_norm = nn.LayerNorm(dim, eps=1e-5)
+        self.pre_lookahead_layer = _PreLookaheadLayer(dim, PRE_LOOKAHEAD_TOKENS)
+        self.encoders = nn.ModuleList([_WenetConformerLayer(dim, heads, ffn_dim) for _ in range(encoder_layers)])
+        self.up_layer = _Upsample1D(dim, stride=2)
+        self.up_embed = _LinearNoSubsampling(dim, dim, max_len=FLOW_MAX_MELS)
+        self.up_encoders = nn.ModuleList(
+            [_WenetConformerLayer(dim, heads, ffn_dim) for _ in range(up_encoder_layers)]
+        )
 
     def forward(self, xs: Tensor, xs_lens: Tensor) -> Tensor:
         t_tok = xs.shape[1]
@@ -328,17 +337,27 @@ class _EstimatorTransformerBlock(nn.Module):
 
 
 class _ConditionalDecoder(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        dim: int = 256,
+        heads: int = 8,
+        head_dim: int = 64,
+        time_emb_dim: int = 1024,
+        mid_blocks: int = 12,
+        blocks_per_stage: int = 4,
+    ) -> None:
         super().__init__()
         self.time_embeddings = _SinusoidalPosEmb(320)
-        self.time_mlp = _TimestepEmbedding(320, 1024)
+        self.time_mlp = _TimestepEmbedding(320, time_emb_dim)
         self.down_blocks = nn.ModuleList(
             [
                 nn.ModuleList(
                     [
-                        _CausalResnetBlock1D(320, 256, 1024),
-                        nn.ModuleList([_EstimatorTransformerBlock(256, 8, 64) for _ in range(4)]),
-                        _LeftCausalConv1d(256, 256, 3),
+                        _CausalResnetBlock1D(320, dim, time_emb_dim),
+                        nn.ModuleList(
+                            [_EstimatorTransformerBlock(dim, heads, head_dim) for _ in range(blocks_per_stage)]
+                        ),
+                        _LeftCausalConv1d(dim, dim, 3),
                     ]
                 )
             ]
@@ -347,26 +366,30 @@ class _ConditionalDecoder(nn.Module):
             [
                 nn.ModuleList(
                     [
-                        _CausalResnetBlock1D(256, 256, 1024),
-                        nn.ModuleList([_EstimatorTransformerBlock(256, 8, 64) for _ in range(4)]),
+                        _CausalResnetBlock1D(dim, dim, time_emb_dim),
+                        nn.ModuleList(
+                            [_EstimatorTransformerBlock(dim, heads, head_dim) for _ in range(blocks_per_stage)]
+                        ),
                     ]
                 )
-                for _ in range(12)
+                for _ in range(mid_blocks)
             ]
         )
         self.up_blocks = nn.ModuleList(
             [
                 nn.ModuleList(
                     [
-                        _CausalResnetBlock1D(512, 256, 1024),
-                        nn.ModuleList([_EstimatorTransformerBlock(256, 8, 64) for _ in range(4)]),
-                        _LeftCausalConv1d(256, 256, 3),
+                        _CausalResnetBlock1D(2 * dim, dim, time_emb_dim),
+                        nn.ModuleList(
+                            [_EstimatorTransformerBlock(dim, heads, head_dim) for _ in range(blocks_per_stage)]
+                        ),
+                        _LeftCausalConv1d(dim, dim, 3),
                     ]
                 )
             ]
         )
-        self.final_block = _CausalBlock1D(256, 256)
-        self.final_proj = nn.Conv1d(256, 80, 1)
+        self.final_block = _CausalBlock1D(dim, dim)
+        self.final_proj = nn.Conv1d(dim, 80, 1)
 
     def forward(
         self,
@@ -415,10 +438,20 @@ class _ConditionalDecoder(nn.Module):
 
 
 class _CausalConditionalCFM(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        dim: int = 256,
+        heads: int = 8,
+        head_dim: int = 64,
+        time_emb_dim: int = 1024,
+        mid_blocks: int = 12,
+        blocks_per_stage: int = 4,
+        timesteps: int = FLOW_TIMESTEPS,
+    ) -> None:
         super().__init__()
-        self.estimator = _ConditionalDecoder()
-        t_lin = torch.linspace(0.0, 1.0, FLOW_TIMESTEPS + 1, dtype=torch.bfloat16)
+        self.timesteps = timesteps
+        self.estimator = _ConditionalDecoder(dim, heads, head_dim, time_emb_dim, mid_blocks, blocks_per_stage)
+        t_lin = torch.linspace(0.0, 1.0, timesteps + 1, dtype=torch.bfloat16)
         t_cos = (1.0 - torch.cos(t_lin * 0.5 * math.pi)).float()
         self.register_buffer("t_span", t_cos, persistent=False)
 
@@ -444,7 +477,7 @@ class _CausalConditionalCFM(nn.Module):
         )
         x_in = torch.empty((2 * bsz, 80, seq_len), device=mu.device, dtype=dtype)
 
-        for step in range(FLOW_TIMESTEPS):
+        for step in range(self.timesteps):
             t_cur = self.t_span[step]
             dt = self.t_span[step + 1] - t_cur
             x_cast = x.to(dtype)
@@ -464,13 +497,32 @@ class CausalMaskedDiffWithXvec(nn.Module):
     PROMPT_NOISE_FRAMES = MAX_DEC_PROMPT_MELS  # 500
     TOTAL_NOISE_FRAMES = PROMPT_NOISE_FRAMES + (MAX_UTTERANCE_SPEECH_TOKENS + 16) * TOKEN_MEL_RATIO  # 2,580
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        encoder_dim: int = 512,
+        encoder_heads: int = 8,
+        encoder_ffn_dim: int = 2048,
+        encoder_layers: int = 6,
+        up_encoder_layers: int = 4,
+        decoder_dim: int = 256,
+        decoder_heads: int = 8,
+        decoder_head_dim: int = 64,
+        time_emb_dim: int = 1024,
+        mid_blocks: int = 12,
+        blocks_per_stage: int = 4,
+        timesteps: int = FLOW_TIMESTEPS,
+    ) -> None:
         super().__init__()
-        self.input_embedding = nn.Embedding(SPEECH_CODE_VOCAB_SIZE, 512)
+        self.input_embedding = nn.Embedding(SPEECH_CODE_VOCAB_SIZE, encoder_dim)
         self.spk_embed_affine_layer = nn.Linear(192, 80)
-        self.encoder = _UpsampleConformerEncoder()
-        self.encoder_proj = nn.Linear(512, 80)
-        self.decoder = _CausalConditionalCFM()
+        self.encoder = _UpsampleConformerEncoder(
+            encoder_dim, encoder_heads, encoder_ffn_dim, encoder_layers, up_encoder_layers
+        )
+        self.encoder_proj = nn.Linear(encoder_dim, 80)
+        self.decoder = _CausalConditionalCFM(
+            decoder_dim, decoder_heads, decoder_head_dim, time_emb_dim, mid_blocks, blocks_per_stage, timesteps
+        )
 
         gen = torch.Generator().manual_seed(FLOW_NOISE_SEED)
         # Match upstream two-part draw (`1000` default cap + extension) so positions < 1000 match seed 0.
@@ -586,12 +638,13 @@ class CausalMaskedDiffWithXvec(nn.Module):
         decoded_tokens: Tensor,
         is_finished: Tensor,
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """Run bounded-context flow decoding and return `(new_mel_22, n_new_mels, next_decoded_tokens)`."""
+        """Run batched bounded-context flow decoding across `B` streams and return `(new_mel_22, n_new_mels, next_decoded_tokens)`."""
         device = utterance_tokens.device
-        fin = is_finished.long().view(1) > 0
-        u_len = utterance_len.long().view(1).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS)
-        dec_cur = decoded_tokens.long().view(1).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS)
-        p_len = prompt_token_len.long().view(1).clamp(1, MAX_DEC_PROMPT_TOKENS)
+        bsz = utterance_tokens.shape[0]
+        fin = is_finished.long().view(bsz) > 0
+        u_len = utterance_len.long().view(bsz).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS)
+        dec_cur = decoded_tokens.long().view(bsz).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS)
+        p_len = prompt_token_len.long().view(bsz).clamp(1, MAX_DEC_PROMPT_TOKENS)
 
         holdback = torch.where(fin, torch.zeros_like(u_len), torch.full_like(u_len, PRE_LOOKAHEAD_TOKENS))
         avail_end = (u_len - holdback).clamp(min=0)
@@ -604,52 +657,52 @@ class CausalMaskedDiffWithXvec(nn.Module):
         win_u_len = (flow_end - start_u).clamp(0, FLOW_LEFT_CONTEXT_TOKENS + MAX_NEW_CHUNK_TOKENS)
         total_tok_len = (p_len + win_u_len).clamp(1, FLOW_MAX_TOKENS)
 
-        # Assemble `[prompt_tokens[0..P-1] | utterance_tokens[start_u..flow_end-1] | 0]` statically.
-        t_idx = torch.arange(FLOW_MAX_TOKENS, device=device, dtype=torch.long)
-        p_gather = prompt_tokens[0].index_select(0, t_idx.clamp(max=MAX_DEC_PROMPT_TOKENS - 1))
-        u_pos = (start_u[0] + (t_idx - p_len[0])).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS - 1)
-        u_gather = utterance_tokens[0].index_select(0, u_pos)
+        # Assemble `[prompt_tokens[0..P-1] | utterance_tokens[start_u..flow_end-1] | 0]` statically per stream.
+        t_idx = torch.arange(FLOW_MAX_TOKENS, device=device, dtype=torch.long).unsqueeze(0)
+        p_gather = prompt_tokens.gather(1, t_idx.clamp(max=MAX_DEC_PROMPT_TOKENS - 1).expand(bsz, -1))
+        u_pos = (start_u.unsqueeze(1) + (t_idx - p_len.unsqueeze(1))).clamp(0, MAX_UTTERANCE_SPEECH_TOKENS - 1)
+        u_gather = utterance_tokens.gather(1, u_pos)
         combined_tokens = torch.where(
-            t_idx < p_len[0],
+            t_idx < p_len.unsqueeze(1),
             p_gather,
-            torch.where(t_idx < total_tok_len[0], u_gather, torch.zeros_like(t_idx)),
-        ).unsqueeze(0).clamp(0, SPEECH_CODE_VOCAB_SIZE - 1)
+            torch.where(t_idx < total_tok_len.unsqueeze(1), u_gather, torch.zeros_like(u_gather)),
+        ).clamp(0, SPEECH_CODE_VOCAB_SIZE - 1)
 
         enc_in = self.input_embedding(combined_tokens)
         enc_out = self.encoder(enc_in, total_tok_len)
-        mu = self.encoder_proj(enc_out).transpose(1, 2).contiguous()  # [1, 80, 640]
+        mu = self.encoder_proj(enc_out).transpose(1, 2).contiguous()  # [B, 80, 640]
 
-        lookahead_mels = torch.where(fin, torch.zeros_like(total_tok_len), torch.full_like(total_tok_len, PRE_LOOKAHEAD_TOKENS * TOKEN_MEL_RATIO))
+        lookahead_mels = torch.where(
+            fin, torch.zeros_like(total_tok_len), torch.full_like(total_tok_len, PRE_LOOKAHEAD_TOKENS * TOKEN_MEL_RATIO)
+        )
         valid_mels = (total_tok_len * TOKEN_MEL_RATIO - lookahead_mels).clamp(0, FLOW_MAX_MELS)
-        f_idx = torch.arange(FLOW_MAX_MELS, device=device, dtype=torch.long)
-        mel_mask = (f_idx.view(1, 1, FLOW_MAX_MELS) < valid_mels.view(1, 1, 1)).to(torch.float32)
+        f_idx = torch.arange(FLOW_MAX_MELS, device=device, dtype=torch.long).unsqueeze(0)
+        mel_mask = (f_idx.unsqueeze(1) < valid_mels.view(bsz, 1, 1)).to(torch.float32)
 
         p_mels = p_len * TOKEN_MEL_RATIO
-        utt_noise_pos = (self.PROMPT_NOISE_FRAMES + start_u[0] * TOKEN_MEL_RATIO + (f_idx - p_mels[0])).clamp(
-            self.PROMPT_NOISE_FRAMES, self.TOTAL_NOISE_FRAMES - 1
+        utt_noise_pos = (
+            self.PROMPT_NOISE_FRAMES + start_u.unsqueeze(1) * TOKEN_MEL_RATIO + (f_idx - p_mels.unsqueeze(1))
+        ).clamp(self.PROMPT_NOISE_FRAMES, self.TOTAL_NOISE_FRAMES - 1)
+        noise_idx = torch.where(
+            f_idx < p_mels.unsqueeze(1), f_idx.clamp(max=self.PROMPT_NOISE_FRAMES - 1), utt_noise_pos
         )
-        noise_idx = torch.where(f_idx < p_mels[0], f_idx.clamp(max=self.PROMPT_NOISE_FRAMES - 1), utt_noise_pos)
-        noised_mels = self.flow_noise.index_select(2, noise_idx) * mel_mask
+        noised_mels = self.flow_noise.expand(bsz, 80, -1).gather(2, noise_idx.unsqueeze(1).expand(bsz, 80, -1)) * mel_mask
 
         cond_pad = F.pad(prompt_feat.transpose(1, 2), (0, FLOW_MAX_MELS - MAX_DEC_PROMPT_MELS))
         cond_mels = torch.where(
-            (f_idx.view(1, 1, FLOW_MAX_MELS) < p_mels.view(1, 1, 1)),
+            f_idx.unsqueeze(1) < p_mels.view(bsz, 1, 1),
             cond_pad,
             torch.zeros_like(cond_pad),
         )
 
-        feat = self.decoder(mu * mel_mask.to(mu.dtype), mel_mask, noised_mels, spk_proj, cond_mels)  # [1, 80, 640] fp32
+        feat = self.decoder(mu * mel_mask.to(mu.dtype), mel_mask, noised_mels, spk_proj, cond_mels)  # [B, 80, 640] fp32
 
         new_mel_start = (p_len + left_ctx) * TOKEN_MEL_RATIO
         n_new_mels = (new_tok_count * TOKEN_MEL_RATIO).clamp(0, MAX_NEW_CHUNK_MELS)
-        gather_new = (new_mel_start[0] + torch.arange(MAX_NEW_CHUNK_MELS, device=device, dtype=torch.long)).clamp(
-            0, FLOW_MAX_MELS - 1
-        )
-        new_mel_22 = feat.index_select(2, gather_new)
-        new_mask = (
-            torch.arange(MAX_NEW_CHUNK_MELS, device=device, dtype=torch.long).view(1, 1, MAX_NEW_CHUNK_MELS)
-            < n_new_mels.view(1, 1, 1)
-        ).to(torch.float32)
+        m22_idx = torch.arange(MAX_NEW_CHUNK_MELS, device=device, dtype=torch.long).unsqueeze(0)
+        gather_new = (new_mel_start.unsqueeze(1) + m22_idx).clamp(0, FLOW_MAX_MELS - 1)
+        new_mel_22 = feat.gather(2, gather_new.unsqueeze(1).expand(bsz, 80, -1))
+        new_mask = (m22_idx.unsqueeze(1) < n_new_mels.view(bsz, 1, 1)).to(torch.float32)
         return new_mel_22 * new_mask, n_new_mels, target_end
 
 
@@ -690,23 +743,23 @@ class _HiFTResBlock(nn.Module):
 
 
 class _ConvRNNF0Predictor(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, channels: int = 512) -> None:
         super().__init__()
         self.condnet = nn.ModuleList(
             [
-                nn.Conv1d(80, 512, 3, padding=1),
+                nn.Conv1d(80, channels, 3, padding=1),
                 nn.ELU(),
-                nn.Conv1d(512, 512, 3, padding=1),
+                nn.Conv1d(channels, channels, 3, padding=1),
                 nn.ELU(),
-                nn.Conv1d(512, 512, 3, padding=1),
+                nn.Conv1d(channels, channels, 3, padding=1),
                 nn.ELU(),
-                nn.Conv1d(512, 512, 3, padding=1),
+                nn.Conv1d(channels, channels, 3, padding=1),
                 nn.ELU(),
-                nn.Conv1d(512, 512, 3, padding=1),
+                nn.Conv1d(channels, channels, 3, padding=1),
                 nn.ELU(),
             ]
         )
-        self.classifier = nn.Linear(512, 1)
+        self.classifier = nn.Linear(channels, 1)
 
     def forward(self, x: Tensor, mask: Tensor) -> Tensor:
         for i in range(0, 10, 2):
@@ -743,24 +796,23 @@ class _SourceModuleHnNSF(nn.Module):
         )
 
     def forward(self, f0_frames: Tensor, valid_mels: Tensor, sample_cursor: Tensor) -> Tensor:
-        """Synthesize `[1, 1, MAX_HIFT_SAMPLES]` harmonic-plus-noise source aligned to `valid_mels`."""
+        """Synthesize `[B, 1, MAX_HIFT_SAMPLES]` harmonic-plus-noise source aligned to `valid_mels`."""
         device = f0_frames.device
-        f0_up = f0_frames.repeat_interleave(SAMPLES_PER_MEL_FRAME, dim=1).unsqueeze(-1)  # [1, 14400, 1]
-        fn = f0_up * self.harmonic_ids  # [1, 14400, 9]
+        bsz = f0_frames.shape[0]
+        f0_up = f0_frames.repeat_interleave(SAMPLES_PER_MEL_FRAME, dim=1).unsqueeze(-1)  # [B, 14400, 1]
+        fn = f0_up * self.harmonic_ids  # [B, 14400, 9]
         rad = (fn / float(SAMPLE_RATE)).remainder(1.0)
         rad_head = rad[:, :1, :] + self.rand_ini.unsqueeze(1)
         rad = torch.cat([rad_head, rad[:, 1:, :]], dim=1)
 
         rad_down = F.interpolate(
             rad.transpose(1, 2), scale_factor=1.0 / float(SAMPLES_PER_MEL_FRAME), mode="linear"
-        ).transpose(1, 2)  # [1, 30, 9]
+        ).transpose(1, 2)  # [B, 30, 9]
         cum = torch.cumsum(rad_down, dim=1) * (2.0 * math.pi * float(SAMPLES_PER_MEL_FRAME))
         # Clamp frames >= valid_mels to valid_mels - 1 so linear upsampling matches unpadded boundary clamping.
-        clamp_idx = torch.minimum(
-            torch.arange(MAX_HIFT_MELS, device=device, dtype=torch.long),
-            (valid_mels.long().view(1) - 1).clamp(min=0),
-        )
-        cum_clamped = cum.index_select(1, clamp_idx)
+        m_idx = torch.arange(MAX_HIFT_MELS, device=device, dtype=torch.long).unsqueeze(0)
+        clamp_idx = torch.minimum(m_idx, (valid_mels.long().view(bsz, 1) - 1).clamp(min=0))
+        cum_clamped = cum.gather(1, clamp_idx.unsqueeze(-1).expand(bsz, MAX_HIFT_MELS, cum.shape[-1]))
         phase_up = F.interpolate(
             cum_clamped.transpose(1, 2), scale_factor=float(SAMPLES_PER_MEL_FRAME), mode="linear"
         ).transpose(1, 2)
@@ -768,43 +820,40 @@ class _SourceModuleHnNSF(nn.Module):
 
         uv = (f0_up > self.voiced_threshold).to(torch.float32)
         noise_amp = uv * self.noise_std + (1.0 - uv) * (self.sine_amp / 3.0)
-        pos = (sample_cursor.long().view(1) + torch.arange(MAX_HIFT_SAMPLES, device=device, dtype=torch.long)).remainder(
-            HIFT_NOISE_SAMPLES
-        )
-        noise = noise_amp * self.noise_table.index_select(1, pos)
+        s_idx = torch.arange(MAX_HIFT_SAMPLES, device=device, dtype=torch.long).unsqueeze(0)
+        pos = (sample_cursor.long().view(bsz, 1) + s_idx).remainder(HIFT_NOISE_SAMPLES)
+        noise_vals = self.noise_table[0].index_select(0, pos.reshape(-1)).view(bsz, MAX_HIFT_SAMPLES, -1)
+        noise = noise_amp * noise_vals
         excit = sines * uv + noise
-        merged = torch.tanh(self.l_linear(excit)).transpose(1, 2)  # [1, 1, 14400]
-        s_mask = (
-            torch.arange(MAX_HIFT_SAMPLES, device=device, dtype=torch.long).view(1, 1, MAX_HIFT_SAMPLES)
-            < (valid_mels.long().view(1, 1, 1) * SAMPLES_PER_MEL_FRAME)
-        ).to(torch.float32)
+        merged = torch.tanh(self.l_linear(excit)).transpose(1, 2)  # [B, 1, 14400]
+        s_mask = (s_idx.unsqueeze(1) < (valid_mels.long().view(bsz, 1, 1) * SAMPLES_PER_MEL_FRAME)).to(torch.float32)
         return merged * s_mask
 
 
 @dataclass
 class S3GenStreamState:
-    """Per-request device streaming state for bounded-context flow and overlap-add HiFT."""
+    """Per-slot device streaming state for bounded-context flow and overlap-add HiFT."""
 
-    utterance_tokens: Tensor  # [1, MAX_UTTERANCE_SPEECH_TOKENS] int64
-    utterance_len: Tensor  # [1] int64
-    decoded_tokens: Tensor  # [1] int64
-    source_sample_cursor: Tensor  # [1] int64
-    is_first_chunk: Tensor  # [1] int64 (1 before first emitted chunk, 0 afterwards)
-    mel_cache: Tensor  # [1, 80, MEL_CACHE_FRAMES] float32
-    source_cache: Tensor  # [1, 1, SOURCE_CACHE_SAMPLES] float32
-    speech_cache: Tensor  # [1, SOURCE_CACHE_SAMPLES] float32
+    utterance_tokens: Tensor  # [record_slots, MAX_UTTERANCE_SPEECH_TOKENS] int64
+    utterance_len: Tensor  # [record_slots] int64
+    decoded_tokens: Tensor  # [record_slots] int64
+    source_sample_cursor: Tensor  # [record_slots] int64
+    is_first_chunk: Tensor  # [record_slots] int64 (1 before first emitted chunk, 0 afterwards)
+    mel_cache: Tensor  # [record_slots, 80, MEL_CACHE_FRAMES] float32
+    source_cache: Tensor  # [record_slots, 1, SOURCE_CACHE_SAMPLES] float32
+    speech_cache: Tensor  # [record_slots, SOURCE_CACHE_SAMPLES] float32
 
     @classmethod
-    def allocate(cls, device: torch.device) -> S3GenStreamState:
+    def allocate(cls, device: torch.device, capacity: int = 1) -> S3GenStreamState:
         return cls(
-            utterance_tokens=torch.zeros((1, MAX_UTTERANCE_SPEECH_TOKENS), device=device, dtype=torch.int64),
-            utterance_len=torch.zeros((1,), device=device, dtype=torch.int64),
-            decoded_tokens=torch.zeros((1,), device=device, dtype=torch.int64),
-            source_sample_cursor=torch.zeros((1,), device=device, dtype=torch.int64),
-            is_first_chunk=torch.ones((1,), device=device, dtype=torch.int64),
-            mel_cache=torch.zeros((1, 80, MEL_CACHE_FRAMES), device=device, dtype=torch.float32),
-            source_cache=torch.zeros((1, 1, SOURCE_CACHE_SAMPLES), device=device, dtype=torch.float32),
-            speech_cache=torch.zeros((1, SOURCE_CACHE_SAMPLES), device=device, dtype=torch.float32),
+            utterance_tokens=torch.zeros((capacity, MAX_UTTERANCE_SPEECH_TOKENS), device=device, dtype=torch.int64),
+            utterance_len=torch.zeros((capacity,), device=device, dtype=torch.int64),
+            decoded_tokens=torch.zeros((capacity,), device=device, dtype=torch.int64),
+            source_sample_cursor=torch.zeros((capacity,), device=device, dtype=torch.int64),
+            is_first_chunk=torch.ones((capacity,), device=device, dtype=torch.int64),
+            mel_cache=torch.zeros((capacity, 80, MEL_CACHE_FRAMES), device=device, dtype=torch.float32),
+            source_cache=torch.zeros((capacity, 1, SOURCE_CACHE_SAMPLES), device=device, dtype=torch.float32),
+            speech_cache=torch.zeros((capacity, SOURCE_CACHE_SAMPLES), device=device, dtype=torch.float32),
         )
 
     def reset(self) -> None:
@@ -816,6 +865,20 @@ class S3GenStreamState:
         self.mel_cache.zero_()
         self.source_cache.zero_()
         self.speech_cache.zero_()
+
+    def reset_masked(self, mask: Tensor) -> None:
+        """Reset streaming caches exclusively for slots where boolean `mask` (`[record_slots]`) is True."""
+        m = mask.view(-1).bool()
+        m2 = m.unsqueeze(1)
+        m3 = m.view(-1, 1, 1)
+        self.utterance_tokens.masked_fill_(m2, 0)
+        self.utterance_len.masked_fill_(m, 0)
+        self.decoded_tokens.masked_fill_(m, 0)
+        self.source_sample_cursor.masked_fill_(m, 0)
+        self.is_first_chunk.masked_fill_(m, 1)
+        self.mel_cache.masked_fill_(m3, 0.0)
+        self.source_cache.masked_fill_(m3, 0.0)
+        self.speech_cache.masked_fill_(m2, 0.0)
 
 
 def _fold_weight_norm_dict(raw_sd: dict[str, Tensor]) -> dict[str, Tensor]:
@@ -844,37 +907,39 @@ class ChatterboxHiFTGenerator(nn.Module):
     N_FFT = 16
     HOP_LEN = 4
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_channels: int = 512, f0_channels: int = 512) -> None:
         super().__init__()
         self.m_source = _SourceModuleHnNSF()
-        self.conv_pre = nn.Conv1d(80, 512, 7, 1, padding=3)
+        self.conv_pre = nn.Conv1d(80, base_channels, 7, 1, padding=3)
         ups_rates = (8, 5, 3)
         ups_kernels = (16, 11, 7)
         self.ups = nn.ModuleList(
             [
-                nn.ConvTranspose1d(512 // (2**i), 512 // (2 ** (i + 1)), k, u, padding=(k - u) // 2)
+                nn.ConvTranspose1d(
+                    base_channels // (2**i), base_channels // (2 ** (i + 1)), k, u, padding=(k - u) // 2
+                )
                 for i, (u, k) in enumerate(zip(ups_rates, ups_kernels, strict=True))
             ]
         )
         self.source_downs = nn.ModuleList(
             [
-                nn.Conv1d(18, 256, 30, 15, padding=7),
-                nn.Conv1d(18, 128, 6, 3, padding=1),
-                nn.Conv1d(18, 64, 1, 1, padding=0),
+                nn.Conv1d(18, base_channels // 2, 30, 15, padding=7),
+                nn.Conv1d(18, base_channels // 4, 6, 3, padding=1),
+                nn.Conv1d(18, base_channels // 8, 1, 1, padding=0),
             ]
         )
         self.source_resblocks = nn.ModuleList(
             [
-                _HiFTResBlock(256, 7, (1, 3, 5)),
-                _HiFTResBlock(128, 7, (1, 3, 5)),
-                _HiFTResBlock(64, 11, (1, 3, 5)),
+                _HiFTResBlock(base_channels // 2, 7, (1, 3, 5)),
+                _HiFTResBlock(base_channels // 4, 7, (1, 3, 5)),
+                _HiFTResBlock(base_channels // 8, 11, (1, 3, 5)),
             ]
         )
         self.resblocks = nn.ModuleList(
-            [_HiFTResBlock(512 // (2 ** (i + 1)), k, (1, 3, 5)) for i in range(3) for k in (3, 7, 11)]
+            [_HiFTResBlock(base_channels // (2 ** (i + 1)), k, (1, 3, 5)) for i in range(3) for k in (3, 7, 11)]
         )
-        self.conv_post = nn.Conv1d(64, 18, 7, 1, padding=3)
-        self.f0_predictor = _ConvRNNF0Predictor()
+        self.conv_post = nn.Conv1d(base_channels // 8, 18, 7, 1, padding=3)
+        self.f0_predictor = _ConvRNNF0Predictor(f0_channels)
 
         win = torch.hann_window(self.N_FFT, periodic=True, dtype=torch.float64)
         n = torch.arange(self.N_FFT, dtype=torch.float64)
@@ -914,22 +979,23 @@ class ChatterboxHiFTGenerator(nn.Module):
         self.load_state_dict(_fold_weight_norm_dict(raw), strict=True)
 
     def _stft_masked(self, s: Tensor, valid_samples: Tensor) -> Tensor:
-        cap = s.shape[-1]
+        bsz, _, cap = s.shape
         pad = self.N_FFT // 2
-        length = valid_samples.long().view(-1).clamp(min=pad + 1, max=cap)[0]
-        pos = torch.arange(-pad, cap + pad, device=s.device, dtype=torch.long)
+        length = valid_samples.long().view(bsz, 1).clamp(min=pad + 1, max=cap)
+        pos = torch.arange(-pad, cap + pad, device=s.device, dtype=torch.long).unsqueeze(0)
         idx = torch.where(pos < 0, -pos, torch.where(pos < length, pos, 2 * length - 2 - pos)).clamp(0, cap - 1)
-        s_pad = s.index_select(2, idx)
+        s_pad = s.gather(2, idx.unsqueeze(1))
         return torch.cat(
             [F.conv1d(s_pad, self.stft_cos, stride=self.HOP_LEN), F.conv1d(s_pad, self.stft_sin, stride=self.HOP_LEN)],
             dim=1,
         )
 
     def _istft_masked(self, mag: Tensor, ph: Tensor, valid_stft_frames: Tensor) -> Tensor:
+        bsz = mag.shape[0]
         mag = torch.clamp(mag, max=100.0)
         m = (
             torch.arange(mag.shape[-1], device=mag.device, dtype=torch.long).view(1, 1, -1)
-            < valid_stft_frames.long().view(1, 1, 1)
+            < valid_stft_frames.long().view(bsz, 1, 1)
         ).to(torch.float32)
         real = mag * torch.cos(ph) * m
         imag = mag * torch.sin(ph) * m
@@ -942,19 +1008,20 @@ class ChatterboxHiFTGenerator(nn.Module):
 
     def _decode_masked(self, mel_30: Tensor, s_14400: Tensor, valid_mels: Tensor) -> Tensor:
         device = mel_30.device
-        m_count = valid_mels.long().clamp(1, MAX_HIFT_MELS)
-        m0 = (torch.arange(MAX_HIFT_MELS, device=device).view(1, 1, -1) < m_count.view(1, 1, 1)).to(torch.float32)
+        bsz = mel_30.shape[0]
+        m_count = valid_mels.long().view(bsz).clamp(1, MAX_HIFT_MELS)
+        m0 = (torch.arange(MAX_HIFT_MELS, device=device).view(1, 1, -1) < m_count.view(bsz, 1, 1)).to(torch.float32)
         valid_stft = m_count * 120 + 1
-        m_stft = (torch.arange(MAX_HIFT_MELS * 120 + 1, device=device).view(1, 1, -1) < valid_stft.view(1, 1, 1)).to(
-            torch.float32
-        )
+        m_stft = (
+            torch.arange(MAX_HIFT_MELS * 120 + 1, device=device).view(1, 1, -1) < valid_stft.view(bsz, 1, 1)
+        ).to(torch.float32)
         s_stft = self._stft_masked(s_14400, m_count * SAMPLES_PER_MEL_FRAME) * m_stft
 
         masks_u = (
-            (torch.arange(MAX_HIFT_MELS * 8, device=device).view(1, 1, -1) < (m_count * 8).view(1, 1, 1)).to(
+            (torch.arange(MAX_HIFT_MELS * 8, device=device).view(1, 1, -1) < (m_count * 8).view(bsz, 1, 1)).to(
                 torch.float32
             ),
-            (torch.arange(MAX_HIFT_MELS * 40, device=device).view(1, 1, -1) < (m_count * 40).view(1, 1, 1)).to(
+            (torch.arange(MAX_HIFT_MELS * 40, device=device).view(1, 1, -1) < (m_count * 40).view(bsz, 1, 1)).to(
                 torch.float32
             ),
             m_stft,
@@ -985,34 +1052,52 @@ class ChatterboxHiFTGenerator(nn.Module):
         n_new_mels: Tensor,
         is_finished: Tensor,
         state: S3GenStreamState,
+        *,
+        slots: Tensor | None = None,
+        slot_active: Tensor | None = None,
+        slot_row_idx: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Vocode step mel frames with overlap-add cache and emit `[1, 1, 15360]` PCM + `out_samples`."""
+        """Vocode `[B, 80, 22]` mel frames with per-slot overlap-add cache and emit `[B, 1, 15360]` PCM + `out_samples`."""
         device = new_mel_22.device
-        first = state.is_first_chunk > 0
-        fin = is_finished.long().view(1) > 0
-        n_new = n_new_mels.long().view(1).clamp(0, MAX_NEW_CHUNK_MELS)
+        bsz = new_mel_22.shape[0]
+        rec_slots = state.is_first_chunk.shape[0]
+        s_ids = (
+            torch.arange(bsz, device=device, dtype=torch.long).clamp(max=rec_slots - 1)
+            if slots is None
+            else slots.view(bsz).long().clamp(0, rec_slots - 1)
+        )
+
+        first_i64 = state.is_first_chunk.index_select(0, s_ids)
+        cursor_b = state.source_sample_cursor.index_select(0, s_ids)
+        mel_cache_b = state.mel_cache.index_select(0, s_ids)
+        source_cache_b = state.source_cache.index_select(0, s_ids)
+        speech_cache_b = state.speech_cache.index_select(0, s_ids)
+
+        first = first_i64 > 0
+        fin = is_finished.long().view(bsz) > 0
+        n_new = n_new_mels.long().view(bsz).clamp(0, MAX_NEW_CHUNK_MELS)
 
         mel_first = F.pad(new_mel_22, (0, MAX_HIFT_MELS - MAX_NEW_CHUNK_MELS))
-        mel_cont = torch.cat([state.mel_cache, new_mel_22], dim=2)  # [1, 80, 30]
-        mel_in = torch.where(first.view(1, 1, 1), mel_first, mel_cont)
+        mel_cont = torch.cat([mel_cache_b, new_mel_22], dim=2)  # [B, 80, 30]
+        mel_in = torch.where(first.view(bsz, 1, 1), mel_first, mel_cont)
         total_mels = torch.where(first, n_new, MEL_CACHE_FRAMES + n_new)
         m_safe = total_mels.clamp(min=1, max=MAX_HIFT_MELS)
 
-        m0 = (torch.arange(MAX_HIFT_MELS, device=device).view(1, 1, -1) < m_safe.view(1, 1, 1)).to(torch.float32)
+        m0 = (torch.arange(MAX_HIFT_MELS, device=device).view(1, 1, -1) < m_safe.view(bsz, 1, 1)).to(torch.float32)
         f0 = self.f0_predictor(mel_in, m0)
-        s = self.m_source(f0, m_safe, state.source_sample_cursor)
-        s_head = torch.where(first.view(1, 1, 1), s[:, :, :SOURCE_CACHE_SAMPLES], state.source_cache)
+        s = self.m_source(f0, m_safe, cursor_b)
+        s_head = torch.where(first.view(bsz, 1, 1), s[:, :, :SOURCE_CACHE_SAMPLES], source_cache_b)
         s = torch.cat([s_head, s[:, :, SOURCE_CACHE_SAMPLES:]], dim=2)
 
-        wav = self._decode_masked(mel_in, s, m_safe)  # [1, 1, 14400]
+        wav = self._decode_masked(mel_in, s, m_safe)  # [B, 1, 14400]
         trim_len = self.trim_fade.shape[-1]
         wav_first = torch.cat([wav[:, :, :trim_len] * self.trim_fade, wav[:, :, trim_len:]], dim=2)
         blended = (
             wav[:, :, :SOURCE_CACHE_SAMPLES] * self.fade_window[:SOURCE_CACHE_SAMPLES].view(1, 1, -1)
-            + state.speech_cache.unsqueeze(1) * self.fade_window[SOURCE_CACHE_SAMPLES:].view(1, 1, -1)
+            + speech_cache_b.unsqueeze(1) * self.fade_window[SOURCE_CACHE_SAMPLES:].view(1, 1, -1)
         )
         wav_cont = torch.cat([blended, wav[:, :, SOURCE_CACHE_SAMPLES:]], dim=2)
-        wav_post = torch.where(first.view(1, 1, 1), wav_first, wav_cont)
+        wav_post = torch.where(first.view(bsz, 1, 1), wav_first, wav_cont)
 
         # On non-final steps emit `total_mels - 8` frames and save the trailing 8 frames/3840 samples;
         # on final steps emit all `total_mels` frames (0 when first and n_new == 0).
@@ -1025,28 +1110,54 @@ class ChatterboxHiFTGenerator(nn.Module):
         out_samples = out_mels * SAMPLES_PER_MEL_FRAME
 
         cache_mel_start = (m_safe - MEL_CACHE_FRAMES).clamp(min=0)
-        mel_cache_idx = (cache_mel_start + torch.arange(MEL_CACHE_FRAMES, device=device, dtype=torch.long)).clamp(
-            max=MAX_HIFT_MELS - 1
-        )
-        next_mel_cache = mel_in.index_select(2, mel_cache_idx)
+        mel_cache_idx = (
+            cache_mel_start.unsqueeze(1) + torch.arange(MEL_CACHE_FRAMES, device=device, dtype=torch.long).unsqueeze(0)
+        ).clamp(max=MAX_HIFT_MELS - 1)
+        next_mel_cache = mel_in.gather(2, mel_cache_idx.unsqueeze(1).expand(bsz, 80, -1))
 
         cache_samp_start = cache_mel_start * SAMPLES_PER_MEL_FRAME
         samp_cache_idx = (
-            cache_samp_start + torch.arange(SOURCE_CACHE_SAMPLES, device=device, dtype=torch.long)
+            cache_samp_start.unsqueeze(1)
+            + torch.arange(SOURCE_CACHE_SAMPLES, device=device, dtype=torch.long).unsqueeze(0)
         ).clamp(max=MAX_HIFT_SAMPLES - 1)
-        next_src_cache = s.index_select(2, samp_cache_idx)
-        next_speech_cache = wav_post[:, 0, :].index_select(1, samp_cache_idx)
+        next_src_cache = s.gather(2, samp_cache_idx.unsqueeze(1))
+        next_speech_cache = wav_post[:, 0, :].gather(1, samp_cache_idx)
 
         update_cache = can_emit_nonfinal
-        state.mel_cache.copy_(torch.where(update_cache.view(1, 1, 1), next_mel_cache, state.mel_cache))
-        state.source_cache.copy_(torch.where(update_cache.view(1, 1, 1), next_src_cache, state.source_cache))
-        state.speech_cache.copy_(torch.where(update_cache.view(1, 1), next_speech_cache, state.speech_cache))
-        state.is_first_chunk.copy_(torch.where(update_cache, torch.zeros_like(state.is_first_chunk), state.is_first_chunk))
-        state.source_sample_cursor.add_(torch.where(update_cache, out_samples, torch.zeros_like(out_samples)))
+        upd_mel_cache = torch.where(update_cache.view(bsz, 1, 1), next_mel_cache, mel_cache_b)
+        upd_src_cache = torch.where(update_cache.view(bsz, 1, 1), next_src_cache, source_cache_b)
+        upd_speech_cache = torch.where(update_cache.view(bsz, 1), next_speech_cache, speech_cache_b)
+        upd_first = torch.where(update_cache, torch.zeros_like(first_i64), first_i64)
+        upd_cursor = cursor_b + torch.where(update_cache, out_samples, torch.zeros_like(out_samples))
+
+        if slots is None and slot_active is None and slot_row_idx is None and bsz == rec_slots:
+            state.mel_cache.copy_(upd_mel_cache)
+            state.source_cache.copy_(upd_src_cache)
+            state.speech_cache.copy_(upd_speech_cache)
+            state.is_first_chunk.copy_(upd_first)
+            state.source_sample_cursor.copy_(upd_cursor)
+        else:
+            s_arange = torch.arange(rec_slots, device=device, dtype=torch.long)
+            match_bs = s_ids.unsqueeze(1) == s_arange.unsqueeze(0)
+            s_act = match_bs.any(dim=0) if slot_active is None else slot_active.view(rec_slots).bool()
+            s_row = match_bs.to(torch.long).argmax(dim=0) if slot_row_idx is None else slot_row_idx.view(rec_slots).long()
+            state.mel_cache.copy_(
+                torch.where(s_act.view(rec_slots, 1, 1), upd_mel_cache.index_select(0, s_row), state.mel_cache)
+            )
+            state.source_cache.copy_(
+                torch.where(s_act.view(rec_slots, 1, 1), upd_src_cache.index_select(0, s_row), state.source_cache)
+            )
+            state.speech_cache.copy_(
+                torch.where(s_act.view(rec_slots, 1), upd_speech_cache.index_select(0, s_row), state.speech_cache)
+            )
+            state.is_first_chunk.copy_(torch.where(s_act, upd_first.index_select(0, s_row), state.is_first_chunk))
+            state.source_sample_cursor.copy_(
+                torch.where(s_act, upd_cursor.index_select(0, s_row), state.source_sample_cursor)
+            )
 
         pcm_padded = F.pad(wav_post, (0, MAX_OUT_SAMPLES - MAX_HIFT_SAMPLES))
         out_mask = (
             torch.arange(MAX_OUT_SAMPLES, device=device, dtype=torch.long).view(1, 1, MAX_OUT_SAMPLES)
-            < out_samples.view(1, 1, 1)
+            < out_samples.view(bsz, 1, 1)
         ).to(torch.float32)
         return pcm_padded * out_mask, out_samples

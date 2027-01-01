@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Static-shape CUDA-graph-safe Chatterbox `T3` paired batch-2 `[cond, uncond]` Llama-3 model.
+"""Static-shape CUDA-graph-safe Chatterbox `T3` paired `[cond, uncond]` Llama-3 model.
 
 Implements the 30-layer 1024-dim Llama-3 speech-token generator (`t3_cfg.safetensors`),
-32-query Perceiver reference resampler, runtime `exaggeration` emotion projection, and
-paired classifier-free guidance (`guided = cond + cfg_weight * (cond - uncond)`).
+32-query Perceiver reference resampler, runtime `exaggeration` emotion projection,
+per-slot KV caching across `record_slots`, batched `[2 * B, 1, H]` multi-stream decode,
+and paired classifier-free guidance (`guided = cond + cfg_weight * (cond - uncond)`).
 """
 
 from __future__ import annotations
@@ -123,7 +124,7 @@ class _T3PerceiverAttention(nn.Module):
 class _T3Perceiver(nn.Module):
     def __init__(self, hidden_size: int = T3_HIDDEN_SIZE) -> None:
         super().__init__()
-        self.pre_attention_query = nn.Parameter(torch.empty((1, PERCEIVER_QUERIES, hidden_size)))
+        self.pre_attention_query = nn.Parameter(torch.zeros((1, PERCEIVER_QUERIES, hidden_size)))
         self.attn = _T3PerceiverAttention(hidden_size)
 
     def forward(self, context: Tensor, valid_context_len: Tensor | None = None) -> Tensor:
@@ -158,32 +159,44 @@ class _T3Positions(nn.Module):
 
 
 class _LlamaAttention(nn.Module):
-    def __init__(self) -> None:
+    def __init__(self, hidden_size: int = T3_HIDDEN_SIZE) -> None:
         super().__init__()
-        self.q_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_HIDDEN_SIZE, bias=False)
-        self.k_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_HIDDEN_SIZE, bias=False)
-        self.v_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_HIDDEN_SIZE, bias=False)
-        self.o_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_HIDDEN_SIZE, bias=False)
+        self.q_proj: nn.Module = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.k_proj: nn.Module = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.v_proj: nn.Module = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj: nn.Module = nn.Linear(hidden_size, hidden_size, bias=False)
 
 
 class _LlamaMLP(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        hidden_size: int = T3_HIDDEN_SIZE,
+        intermediate_size: int = T3_INTERMEDIATE_SIZE,
+    ) -> None:
         super().__init__()
-        self.gate_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_INTERMEDIATE_SIZE, bias=False)
-        self.up_proj: nn.Module = nn.Linear(T3_HIDDEN_SIZE, T3_INTERMEDIATE_SIZE, bias=False)
-        self.down_proj: nn.Module = nn.Linear(T3_INTERMEDIATE_SIZE, T3_HIDDEN_SIZE, bias=False)
+        self.gate_proj: nn.Module = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.up_proj: nn.Module = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj: nn.Module = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: Tensor) -> Tensor:
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class _LlamaDecoderLayer(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        hidden_size: int = T3_HIDDEN_SIZE,
+        intermediate_size: int = T3_INTERMEDIATE_SIZE,
+        num_heads: int = T3_NUM_HEADS,
+    ) -> None:
         super().__init__()
-        self.input_layernorm = _LlamaRMSNorm()
-        self.self_attn = _LlamaAttention()
-        self.post_attention_layernorm = _LlamaRMSNorm()
-        self.mlp = _LlamaMLP()
+        self.hidden_size = hidden_size
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.input_layernorm = _LlamaRMSNorm(hidden_size)
+        self.self_attn = _LlamaAttention(hidden_size)
+        self.post_attention_layernorm = _LlamaRMSNorm(hidden_size)
+        self.mlp = _LlamaMLP(hidden_size, intermediate_size)
 
     def forward_prefill(
         self,
@@ -194,19 +207,33 @@ class _LlamaDecoderLayer(nn.Module):
         kv_k_layer: Tensor,
         kv_v_layer: Tensor,
         write_mask: Tensor,
+        *,
+        slot: Tensor | None = None,
     ) -> Tensor:
         bsz, seq_len, _ = x.shape
         h = self.input_layernorm(x)
-        q = self.self_attn.q_proj(h).view(bsz, seq_len, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
-        k = self.self_attn.k_proj(h).view(bsz, seq_len, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
-        v = self.self_attn.v_proj(h).view(bsz, seq_len, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
+        q = self.self_attn.q_proj(h).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.self_attn.k_proj(h).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.self_attn.v_proj(h).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
         q = _apply_half_split_rope(q, cos_seq, sin_seq)
         k = _apply_half_split_rope(k, cos_seq, sin_seq)
-        wm = write_mask.view(1, 1, 1, 1)
-        kv_k_layer[:, :, :seq_len, :].copy_(torch.where(wm, k, kv_k_layer[:, :, :seq_len, :]))
-        kv_v_layer[:, :, :seq_len, :].copy_(torch.where(wm, v, kv_v_layer[:, :, :seq_len, :]))
+        if kv_k_layer.ndim == 4:
+            wm = write_mask.view(1, 1, 1, 1)
+            kv_k_layer[:, :, :seq_len, :].copy_(torch.where(wm, k, kv_k_layer[:, :, :seq_len, :]))
+            kv_v_layer[:, :, :seq_len, :].copy_(torch.where(wm, v, kv_v_layer[:, :, :seq_len, :]))
+        else:
+            s_idx = (
+                torch.zeros((1,), device=x.device, dtype=torch.long)
+                if slot is None
+                else slot.view(1).long().clamp(0, kv_k_layer.shape[0] - 1)
+            )
+            wm = write_mask.view(1, 1, 1, 1, 1)
+            old_k = kv_k_layer[:, :, :, :seq_len, :].index_select(0, s_idx)
+            old_v = kv_v_layer[:, :, :, :seq_len, :].index_select(0, s_idx)
+            kv_k_layer[:, :, :, :seq_len, :].index_copy_(0, s_idx, torch.where(wm, k.unsqueeze(0), old_k))
+            kv_v_layer[:, :, :, :seq_len, :].index_copy_(0, s_idx, torch.where(wm, v.unsqueeze(0), old_v))
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias)
-        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, T3_HIDDEN_SIZE)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.hidden_size)
         x = x + self.self_attn.o_proj(attn_out)
         return x + self.mlp(self.post_attention_layernorm(x))
 
@@ -220,46 +247,77 @@ class _LlamaDecoderLayer(nn.Module):
         kv_k_layer: Tensor,
         kv_v_layer: Tensor,
         write_mask: Tensor,
+        slots: Tensor,
+        slot_row_idx: Tensor,
     ) -> Tensor:
-        bsz = x.shape[0]
+        two_bsz = x.shape[0]
+        bsz = two_bsz // 2
         h = self.input_layernorm(x)
-        q = self.self_attn.q_proj(h).view(bsz, 1, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
-        k = self.self_attn.k_proj(h).view(bsz, 1, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
-        v = self.self_attn.v_proj(h).view(bsz, 1, T3_NUM_HEADS, T3_HEAD_DIM).transpose(1, 2)
+        q = self.self_attn.q_proj(h).view(two_bsz, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.self_attn.k_proj(h).view(two_bsz, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.self_attn.v_proj(h).view(two_bsz, 1, self.num_heads, self.head_dim).transpose(1, 2)
         q = _apply_half_split_rope(q, cos_step, sin_step)
         k = _apply_half_split_rope(k, cos_step, sin_step)
-        wm = write_mask.view(1, 1, 1, 1)
-        old_k = kv_k_layer.gather(2, scatter_idx)
-        old_v = kv_v_layer.gather(2, scatter_idx)
-        kv_k_layer.scatter_(2, scatter_idx, torch.where(wm, k, old_k))
-        kv_v_layer.scatter_(2, scatter_idx, torch.where(wm, v, old_v))
-        attn_out = F.scaled_dot_product_attention(q, kv_k_layer, kv_v_layer, attn_mask=attn_bias)
-        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, 1, T3_HIDDEN_SIZE)
+
+        # Scatter 1 position per physical slot via slot_row_idx so inactive rows with
+        # row_slot_ids == 0 never overwrite an active stream assigned to slot 0.
+        k_for_slots = k.reshape(bsz, 2, self.num_heads, 1, self.head_dim).index_select(0, slot_row_idx)
+        v_for_slots = v.reshape(bsz, 2, self.num_heads, 1, self.head_dim).index_select(0, slot_row_idx)
+        old_k = kv_k_layer.gather(3, scatter_idx)
+        old_v = kv_v_layer.gather(3, scatter_idx)
+        kv_k_layer.scatter_(3, scatter_idx, torch.where(write_mask, k_for_slots, old_k))
+        kv_v_layer.scatter_(3, scatter_idx, torch.where(write_mask, v_for_slots, old_v))
+
+        max_ctx = kv_k_layer.shape[3]
+        k_attn = kv_k_layer.index_select(0, slots).view(two_bsz, self.num_heads, max_ctx, self.head_dim)
+        v_attn = kv_v_layer.index_select(0, slots).view(two_bsz, self.num_heads, max_ctx, self.head_dim)
+        attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=attn_bias)
+        attn_out = attn_out.transpose(1, 2).contiguous().view(two_bsz, 1, self.hidden_size)
         x = x + self.self_attn.o_proj(attn_out)
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
 class _LlamaBackbone(nn.Module):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        hidden_size: int = T3_HIDDEN_SIZE,
+        intermediate_size: int = T3_INTERMEDIATE_SIZE,
+        num_layers: int = T3_NUM_LAYERS,
+        num_heads: int = T3_NUM_HEADS,
+    ) -> None:
         super().__init__()
-        self.layers = nn.ModuleList([_LlamaDecoderLayer() for _ in range(T3_NUM_LAYERS)])
-        self.norm = _LlamaRMSNorm()
+        self.layers = nn.ModuleList(
+            [_LlamaDecoderLayer(hidden_size, intermediate_size, num_heads) for _ in range(num_layers)]
+        )
+        self.norm = _LlamaRMSNorm(hidden_size)
 
 
 class ChatterboxT3(nn.Module):
-    """Paired batch-2 `[cond, uncond]` Chatterbox Original `T3` speech-token generator."""
+    """Paired `[cond, uncond]` Chatterbox `T3` speech-token generator supporting multi-slot batched decode."""
 
     UNUSED_CHECKPOINT_KEYS = frozenset({"text_head.weight", "tfmr.embed_tokens.weight"})
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_size: int = T3_HIDDEN_SIZE,
+        intermediate_size: int = T3_INTERMEDIATE_SIZE,
+        num_layers: int = T3_NUM_LAYERS,
+        num_heads: int = T3_NUM_HEADS,
+    ) -> None:
         super().__init__()
-        self.text_emb = nn.Embedding(TEXT_VOCAB_SIZE, T3_HIDDEN_SIZE)
-        self.speech_emb = nn.Embedding(SPEECH_VOCAB_SIZE, T3_HIDDEN_SIZE)
-        self.speech_head = nn.Linear(T3_HIDDEN_SIZE, SPEECH_VOCAB_SIZE, bias=False)
-        self.text_pos_emb = _T3Positions(ORIGINAL_TEXT_POSITIONS, T3_HIDDEN_SIZE)
-        self.speech_pos_emb = _T3Positions(ORIGINAL_SPEECH_POSITIONS, T3_HIDDEN_SIZE)
-        self.cond_enc = _T3Conditioning(T3_HIDDEN_SIZE, 256)
-        self.tfmr = _LlamaBackbone()
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_layers = num_layers
+        self.num_heads = num_heads
+        self.head_dim = hidden_size // num_heads
+        self.text_emb = nn.Embedding(TEXT_VOCAB_SIZE, hidden_size)
+        self.speech_emb = nn.Embedding(SPEECH_VOCAB_SIZE, hidden_size)
+        self.speech_head = nn.Linear(hidden_size, SPEECH_VOCAB_SIZE, bias=False)
+        self.text_pos_emb = _T3Positions(ORIGINAL_TEXT_POSITIONS, hidden_size)
+        self.speech_pos_emb = _T3Positions(ORIGINAL_SPEECH_POSITIONS, hidden_size)
+        self.cond_enc = _T3Conditioning(hidden_size, 256)
+        self.tfmr = _LlamaBackbone(hidden_size, intermediate_size, num_layers, num_heads)
 
     @classmethod
     def from_safetensors_streaming(
@@ -364,8 +422,9 @@ class ChatterboxT3(nn.Module):
         kv_v: Tensor,
         *,
         active_mask: Tensor,
+        slot: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        """Run paired `[cond, uncond]` prefill and return `(raw_logits_2, prompt_len)`."""
+        """Run paired `[cond, uncond]` prefill for `slot` and return `(raw_logits_2, prompt_len)`."""
         device = token_ids.device
         dtype = self.text_emb.weight.dtype
         prefill_chunk = token_ids.shape[0]
@@ -398,15 +457,15 @@ class ChatterboxT3(nn.Module):
                 ),
             ),
         )
-        text_pos = self.text_pos_emb.emb(t_idx)  # [text_cap, 1024]
+        text_pos = self.text_pos_emb.emb(t_idx)  # [text_cap, H]
         cond_text = self.text_emb(framed_ids) + text_pos
         uncond_text = text_pos
-        paired_text = torch.stack([cond_text, uncond_text], dim=0)  # [2, text_cap, 1024]
+        paired_text = torch.stack([cond_text, uncond_text], dim=0)  # [2, text_cap, H]
 
-        bos_single = self.speech_emb.weight[START_SPEECH_TOKEN] + self.speech_pos_emb.emb.weight[0]  # [1024]
+        bos_single = self.speech_emb.weight[START_SPEECH_TOKEN] + self.speech_pos_emb.emb.weight[0]  # [H]
         tail_cap = text_cap + 2
         tail_idx = torch.arange(tail_cap, device=device, dtype=torch.long)
-        text_gather = tail_idx.clamp(max=text_cap - 1).view(1, tail_cap, 1).expand(2, tail_cap, T3_HIDDEN_SIZE)
+        text_gather = tail_idx.clamp(max=text_cap - 1).view(1, tail_cap, 1).expand(2, tail_cap, self.hidden_size)
         tail_from_text = paired_text.gather(1, text_gather)
         is_text = tail_idx.view(1, tail_cap, 1) < l_text.view(1, 1, 1)
         is_bos = (tail_idx.view(1, tail_cap, 1) == l_text.view(1, 1, 1)) | (
@@ -415,12 +474,12 @@ class ChatterboxT3(nn.Module):
         tail_embeds = torch.where(
             is_text,
             tail_from_text,
-            torch.where(is_bos, bos_single.view(1, 1, T3_HIDDEN_SIZE), torch.zeros_like(tail_from_text)),
+            torch.where(is_bos, bos_single.view(1, 1, self.hidden_size), torch.zeros_like(tail_from_text)),
         )
 
-        emo_vec = self.cond_enc.emotion_adv_fc(exaggeration.view(1, 1, 1).to(dtype))  # [1, 1, 1024]
+        emo_vec = self.cond_enc.emotion_adv_fc(exaggeration.view(1, 1, 1).to(dtype))  # [1, 1, H]
         prefix = torch.cat([spkr_proj.to(dtype), perceiver_embs.to(dtype), emo_vec], dim=1).expand(2, -1, -1)
-        x = torch.cat([prefix, tail_embeds], dim=1)  # [2, 34 + prefill_chunk + 5, 1024]
+        x = torch.cat([prefix, tail_embeds], dim=1)  # [2, 34 + prefill_chunk + 5, H]
         seq_cap = x.shape[1]
         prompt_len = (34 + l_text + 2).clamp(max=seq_cap)  # [1]
 
@@ -436,10 +495,10 @@ class ChatterboxT3(nn.Module):
         sin_seq = sin[:, :, :seq_cap, :]
         for layer_idx, layer in enumerate(self.tfmr.layers):
             x = layer.forward_prefill(
-                x, cos_seq, sin_seq, attn_bias, kv_k[layer_idx], kv_v[layer_idx], active_mask
+                x, cos_seq, sin_seq, attn_bias, kv_k[layer_idx], kv_v[layer_idx], active_mask, slot=slot
             )
         x = self.tfmr.norm(x)
-        last_hidden = x.index_select(1, (prompt_len - 1).view(1))[:, 0, :]  # [2, 1024]
+        last_hidden = x.index_select(1, (prompt_len - 1).view(1))[:, 0, :]  # [2, H]
         return self.speech_head(last_hidden).float(), prompt_len
 
     def decode_step_paired(
@@ -453,40 +512,75 @@ class ChatterboxT3(nn.Module):
         kv_v: Tensor,
         *,
         active_mask: Tensor,
+        slots: Tensor | None = None,
+        slot_active: Tensor | None = None,
+        slot_row_idx: Tensor | None = None,
     ) -> Tensor:
-        """Run one paired `[cond, uncond]` decode step and return raw speech logits `[2, 8194]`."""
+        """Run one batched paired `[cond, uncond]` decode step across `B` streams and return `[2 * B, 8194]` logits."""
         device = speech_token.device
         dtype = self.text_emb.weight.dtype
-        max_ctx = kv_k.shape[3]
-        safe_tok = speech_token.long().view(1).clamp(0, SPEECH_VOCAB_SIZE - 1)
-        safe_spos = speech_pos.long().view(1).clamp(0, ORIGINAL_SPEECH_POSITIONS - 1)
-        safe_tpos = t3_pos.long().view(1).clamp(0, max_ctx - 1)
+        kv_k_6d = kv_k.unsqueeze(1) if kv_k.ndim == 5 else kv_k
+        kv_v_6d = kv_v.unsqueeze(1) if kv_v.ndim == 5 else kv_v
+        rec_slots = kv_k_6d.shape[1]
+        max_ctx = kv_k_6d.shape[4]
+        bsz = speech_token.numel()
 
-        tok_emb = (self.speech_emb(safe_tok) + self.speech_pos_emb.emb(safe_spos)).view(1, 1, T3_HIDDEN_SIZE)
-        x = tok_emb.expand(2, 1, T3_HIDDEN_SIZE).contiguous()
+        act_b = active_mask.view(bsz).bool()
+        s_ids = (
+            torch.arange(bsz, device=device, dtype=torch.long).clamp(max=rec_slots - 1)
+            if slots is None
+            else slots.view(bsz).long().clamp(0, rec_slots - 1)
+        )
+        if slot_active is None or slot_row_idx is None:
+            s_arange = torch.arange(rec_slots, device=device, dtype=torch.long)
+            match_bs = act_b.unsqueeze(1) & (s_ids.unsqueeze(1) == s_arange.unsqueeze(0))
+            if slot_active is None:
+                slot_active = match_bs.any(dim=0)
+            if slot_row_idx is None:
+                slot_row_idx = match_bs.to(torch.long).argmax(dim=0)
 
-        cos_step = cos.index_select(2, safe_tpos)
-        sin_step = sin.index_select(2, safe_tpos)
-        scatter_idx = safe_tpos.view(1, 1, 1, 1).expand(2, T3_NUM_HEADS, 1, T3_HEAD_DIM)
+        safe_tok = speech_token.long().view(bsz).clamp(0, SPEECH_VOCAB_SIZE - 1)
+        safe_spos = speech_pos.long().view(bsz).clamp(0, ORIGINAL_SPEECH_POSITIONS - 1)
+        safe_tpos = t3_pos.long().view(bsz).clamp(0, max_ctx - 1)
+
+        tok_emb = (self.speech_emb(safe_tok) + self.speech_pos_emb.emb(safe_spos)).view(bsz, 1, self.hidden_size)
+        x = tok_emb.unsqueeze(1).expand(bsz, 2, 1, self.hidden_size).reshape(2 * bsz, 1, self.hidden_size).contiguous()
+
+        paired_tpos = safe_tpos.repeat_interleave(2)
+        cos_step = cos.index_select(2, paired_tpos).permute(2, 0, 1, 3)
+        sin_step = sin.index_select(2, paired_tpos).permute(2, 0, 1, 3)
+        slot_tpos = safe_tpos.index_select(0, slot_row_idx)
+        scatter_idx = slot_tpos.view(rec_slots, 1, 1, 1, 1).expand(rec_slots, 2, self.num_heads, 1, self.head_dim)
+        wm = slot_active.view(rec_slots, 1, 1, 1, 1)
+
         k_idx = torch.arange(max_ctx, device=device, dtype=torch.long).view(1, 1, 1, max_ctx)
         attn_bias = torch.where(
-            k_idx <= safe_tpos.view(1, 1, 1, 1),
+            k_idx <= paired_tpos.view(2 * bsz, 1, 1, 1),
             torch.zeros(1, device=device, dtype=dtype),
             torch.full((1,), torch.finfo(dtype).min, device=device, dtype=dtype),
         )
         for layer_idx, layer in enumerate(self.tfmr.layers):
             x = layer.forward_decode(
-                x, cos_step, sin_step, scatter_idx, attn_bias, kv_k[layer_idx], kv_v[layer_idx], active_mask
+                x,
+                cos_step,
+                sin_step,
+                scatter_idx,
+                attn_bias,
+                kv_k_6d[layer_idx],
+                kv_v_6d[layer_idx],
+                wm,
+                s_ids,
+                slot_row_idx,
             )
-        h = self.tfmr.norm(x)[:, 0, :]  # [2, 1024]
+        h = self.tfmr.norm(x)[:, 0, :]  # [2 * bsz, H]
         return self.speech_head(h).float()
 
     @staticmethod
-    def apply_cfg_and_mask(raw_logits_2: Tensor, cfg_weight: Tensor) -> Tensor:
-        """Combine `[cond, uncond]` logits with `cfg_weight` and mask reserved control tokens."""
-        cond = raw_logits_2[0:1]
-        uncond = raw_logits_2[1:2]
-        w = cfg_weight.float().view(1, 1)
+    def apply_cfg_and_mask(raw_logits_2b: Tensor, cfg_weight: Tensor) -> Tensor:
+        """Combine interleaved `[cond, uncond]` logits `[2 * B, V]` with `cfg_weight` `[B]` and mask control tokens."""
+        cond = raw_logits_2b[0::2]
+        uncond = raw_logits_2b[1::2]
+        w = cfg_weight.float().view(-1, 1)
         guided = cond + w * (cond - uncond)
         guided[:, START_SPEECH_TOKEN] = -torch.inf
         guided[:, STOP_SPEECH_TOKEN + 1 :] = -torch.inf
