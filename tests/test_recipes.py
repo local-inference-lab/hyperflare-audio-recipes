@@ -10,7 +10,11 @@ from hyperflare_audio_recipes.recipes import recipes
 
 
 def test_recipe_registry_is_dict():
-    assert isinstance(recipes(), dict)
+    reg = recipes()
+    assert isinstance(reg, dict)
+    assert "qwen3-tts-0.6b-base" in reg
+    assert "cohere-transcribe-2-2b" in reg
+    assert "cohere-transcribe-2-nano" in reg
 
 
 def test_audio_stream_spec_validation():
