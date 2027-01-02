@@ -49,6 +49,9 @@ COHERE_MAX_MEL_FRAMES = COHERE_MAX_SAMPLES // COHERE_HOP_LENGTH
 COHERE_MAX_ENCODER_FRAMES = 438
 
 PAGE_TOKENS = 64
+# 64 KiB slabs allow Helios to alias all STATE_ROWS slots onto KV_PAGES backing
+# and align Selene host-cache offload transfers.
+KV_PAGE_BYTES = 64 * 1024
 # Matches generation_config.json max_length across both checkpoint sizes.
 MAX_GENERATION_TOKENS = 512
 # Nine 64-token pages hold 5 host prompt tokens, 1 in-graph prepended
@@ -320,10 +323,11 @@ def _make_recipe(
         ranks=MappingProxyType(
             {
                 1: RankCosts(
-                    # Live self-KV plus snapshot self-KV row, per-row/snapshot logits, and state.
+                    # Live self-KV plus one cohere_state_layout StateStorage row (self-KV, cursor,
+                    # consumed count, FP32 logits, flags, and 256-byte alignment padding).
                     state_row_bytes=2 * self_kv_slot_bytes + 512 * 1024,
                     # Exact nominal kv_pages allocation stride in bootstrap.py.
-                    page_bytes=1024,
+                    page_bytes=KV_PAGE_BYTES,
                     # Fixed cross-KV cache plus base CUDA graph capture pool and static audio buffers.
                     graph_bytes=cross_kv_fixed_bytes + 320 * 1024 * 1024,
                 )

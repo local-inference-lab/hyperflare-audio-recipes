@@ -42,8 +42,9 @@ Serve the exported core with the native `flare` binary from
 
 ```sh
 flare run CORE
-# Exported cores also support lowering runtime concurrency via:
-# flare run CORE --max-concurrency N   # 1..=exported concurrency, with prefix-cache snapshot/restore
+# Exported cores also support lowering runtime concurrency and enabling host
+# prefix-cache offload:
+# flare run CORE --max-concurrency N --prefix-cache-memory 1G
 ```
 
 ### Cohere Transcribe 2 transcription requests
@@ -88,6 +89,15 @@ curl http://127.0.0.1:8000/v1/audio/transcriptions \
   timestamps), `/v1/audio/translations`, `chunking_strategy`, speaker
   diarization, streaming audio input, and custom hotword prompts (including
   explicit `prompt="verbatim"`).
+- Prefix-cache checkpoints store the complete transferable decoder state in
+  Helios-managed `STATE_ROWS` (`state_pool`, aliased onto `64 KiB` `KV_PAGES`),
+  supporting resident GPU snapshots and host DRAM prefix-cache offload
+  (`--prefix-cache-memory`) when served below the exported `--max-concurrency`.
+- Feature-slot and request-slot allocation, fence-based retirement, and
+  request scheduling belong to Helios; captured `AUDIO_ENCODE`, prefill,
+  resume, and decode graphs additionally verify `(slot, generation)` ownership,
+  rejecting live active-owner conflicts and invalid continuation indices with
+  request-local error completions without mutating active owners.
 - Dedicated ASR cores reject chat and text-completion routes with HTTP 400.
 
 Run the CPU test suite:

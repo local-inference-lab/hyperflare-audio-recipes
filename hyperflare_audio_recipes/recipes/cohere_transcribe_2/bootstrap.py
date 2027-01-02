@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
@@ -27,6 +28,12 @@ from ignition.components.sampling import (
     PreparedAdmission,
     PreparedCompletion,
     PreparedSampling,
+)
+from ignition.components.state import (
+    StateLayout,
+    StateStorage,
+    gather_rows,
+    scatter_rows,
 )
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation import contract as c
@@ -62,6 +69,7 @@ from .recipe import (
     DEFAULT_MAX_TOKENS_OFFSET,
     DEFAULT_MAX_TOKENS_PER_SECOND,
     EOS_TOKEN_ID,
+    KV_PAGE_BYTES,
     MAX_CONCURRENCY_LIMIT,
     MAX_CONTEXT_TOKENS,
     MAX_PREFILL_CHUNK_TOKENS,
@@ -139,6 +147,47 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"feature_slots must be positive, got {self.feature_slots}")
 
 
+def cohere_state_layout(
+    cfg: CohereTranscribe2Config,
+    *,
+    max_ctx: int = MAX_CONTEXT_TOKENS,
+) -> StateLayout:
+    """Return the aligned ``STATE_ROWS`` byte layout for Cohere Transcribe 2 checkpoints."""
+    if max_ctx < PAGE_TOKENS or max_ctx % PAGE_TOKENS != 0:
+        raise ValueError(
+            f"max_ctx must be a positive multiple of {PAGE_TOKENS}, got {max_ctx}"
+        )
+    return StateLayout.from_specs(
+        [
+            (
+                "self_kv_k",
+                (
+                    cfg.decoder.num_hidden_layers,
+                    cfg.decoder.num_key_value_heads,
+                    max_ctx + 1,
+                    cfg.decoder.head_dim,
+                ),
+                torch.bfloat16,
+            ),
+            (
+                "self_kv_v",
+                (
+                    cfg.decoder.num_hidden_layers,
+                    cfg.decoder.num_key_value_heads,
+                    max_ctx + 1,
+                    cfg.decoder.head_dim,
+                ),
+                torch.bfloat16,
+            ),
+            ("pos_cursor", (1,), torch.int64),
+            ("consumed_tokens", (1,), torch.int64),
+            ("last_step_logits", (cfg.vocab_size,), torch.float32),
+            ("last_step_force_eos", (1,), torch.bool),
+            ("valid", (1,), torch.bool),
+        ]
+    )
+
+
 def expected_state_row_capacity(max_active: int) -> int:
     """Return the exact ``STATE_ROWS`` capacity allocated for ``max_active``."""
     if type(max_active) is not int or not 1 <= max_active <= MAX_CONCURRENCY_LIMIT:
@@ -148,6 +197,23 @@ def expected_state_row_capacity(max_active: int) -> int:
     # Helios reserves max_active + 1 execution STATE_ROWS (width 1); any surplus
     # enables prefix-cache snapshot/restore slots.
     return max_active + 1
+
+
+def expected_kv_page_maximum(
+    cfg: CohereTranscribe2Config,
+    max_active: int,
+    *,
+    max_context: int = MAX_CONTEXT_TOKENS,
+) -> int:
+    """Return the virtual ``KV_PAGES`` page cap covering active KV and aliased ``STATE_ROWS``."""
+    state_rows = expected_state_row_capacity(max_active)
+    row_bytes = cohere_state_layout(cfg, max_ctx=max_context).row_bytes
+    pages = max_active * (max_context // PAGE_TOKENS)
+    # Match Helios's minimum_kv_pages floor of 8,192 tokens per active slot.
+    min_kv_pages = max_active * math.ceil(8192 / PAGE_TOKENS)
+    # Reserve space for all state rows plus 8 MiB of unaliased active KV pages.
+    alias_backing_bytes = state_rows * row_bytes + 8 * 1024 * 1024
+    return max(4096, pages, min_kv_pages, math.ceil(alias_backing_bytes / KV_PAGE_BYTES))
 
 
 def expected_input_buffer_shapes(
@@ -312,7 +378,13 @@ def build_model_contract(
     audio_sig = signatures.get("audio_encode")
     audio_fields = audio_sig.inputs if audio_sig is not None else AUDIO_ENCODE_INPUTS
     inputs_map["audio_encode"] = c.audio_encode_inputs(audio_fields)
-    continuation = c.state_view("state_pool", 64 * 8)
+    state_pool = buffers["state_pool"]
+    if state_pool.ndim != 2 or int(state_pool.shape[1]) <= 0:
+        raise ValueError(
+            f"state_pool must be a 2D tensor with positive row width, got {tuple(state_pool.shape)}"
+        )
+    state_row_bytes = int(state_pool.shape[1])
+    continuation = c.state_view("state_pool", state_row_bytes)
     pending = c.state_view("request_pending_token", 8)
     graphs = c.graph_contracts(
         signatures,
@@ -366,6 +438,7 @@ def _commit_audio_encode_state(
     audio_live_rows: torch.Tensor,
     req_status: torch.Tensor,
     req_generation: torch.Tensor,
+    req_error_code: torch.Tensor,
     cross_kv_k: torch.Tensor,
     cross_kv_v: torch.Tensor,
     cross_enc_lengths: torch.Tensor,
@@ -377,22 +450,48 @@ def _commit_audio_encode_state(
     record_slots: int,
     feature_slots: int,
 ) -> None:
-    """Commit projected cross-KV and ownership only for live, generation-matched audio slots."""
+    """Commit projected cross-KV and ownership only for live, conflict-free audio slots."""
     raw_req_slot = audio_slot[0:1].long()
     req_in_range = (raw_req_slot >= 0) & (raw_req_slot < record_slots)
     safe_req_slot = raw_req_slot.clamp(0, record_slots - 1)
     req_st = req_status.index_select(0, safe_req_slot)
     req_gen = req_generation.index_select(0, safe_req_slot)
-    raw_feat_slot = audio_feature_slot[0:1].long()
-    valid_audio = (
-        (raw_feat_slot >= 0)
-        & (raw_feat_slot < feature_slots)
-        & req_in_range
+    live_req = (
+        req_in_range
         & (req_st == 1)
         & (req_gen == audio_generation[0:1])
         & (audio_live_rows > 0)
     )
+    raw_feat_slot = audio_feature_slot[0:1].long()
+    feat_in_range = (raw_feat_slot >= 0) & (raw_feat_slot < feature_slots)
     safe_slot = raw_feat_slot.clamp(0, feature_slots - 1)
+    cur_owner = cross_owner_slot.index_select(0, safe_slot)
+    cur_owner_gen = cross_owner_gen.index_select(0, safe_slot)
+    has_owner = (cur_owner >= 0) & (cur_owner < record_slots)
+    safe_cur_owner = cur_owner.clamp(0, record_slots - 1)
+    owner_live = (
+        has_owner
+        & (req_status.index_select(0, safe_cur_owner) == 1)
+        & (req_generation.index_select(0, safe_cur_owner) == cur_owner_gen)
+    )
+    same_owner = (cur_owner == safe_req_slot) & (cur_owner_gen == audio_generation[0:1])
+    slot_conflict = owner_live & (~same_owner)
+    valid_audio = live_req & feat_in_range & (~slot_conflict)
+    rejected_live = live_req & ((~feat_in_range) | slot_conflict)
+
+    # Mark request-local failure before completion without touching an active owner's feature slot.
+    prev_err = req_error_code.index_select(0, safe_req_slot)
+    req_status.index_copy_(
+        0,
+        safe_req_slot,
+        torch.where(rejected_live, torch.full_like(req_st, 3), req_st),
+    )
+    req_error_code.index_copy_(
+        0,
+        safe_req_slot,
+        torch.where(rejected_live, torch.full_like(prev_err, 5), prev_err),
+    )
+
     prev_ck = cross_kv_k.index_select(0, safe_slot)
     prev_cv = cross_kv_v.index_select(0, safe_slot)
     prev_len = cross_enc_lengths.index_select(0, safe_slot)
@@ -459,6 +558,7 @@ def _run_prefill_step(
     prefill_sample_enabled: torch.Tensor,
     req_status: torch.Tensor,
     req_generation: torch.Tensor,
+    req_error_code: torch.Tensor,
     req_consumed_tokens: torch.Tensor,
     request_pending_token: torch.Tensor,
     pos_cursor: torch.Tensor,
@@ -498,8 +598,10 @@ def _run_prefill_step(
         & (cross_owner_slot.index_select(0, safe_slot) == slot)
         & (cross_owner_gen.index_select(0, safe_slot) == row_generations[0:1])
     )
+    # Continuation chunks may either name the owned feature slot or pass sentinel -1.
     prev_owner_ok = (
         (cur_pos > 0)
+        & (a_slot == -1)
         & prev_has_audio
         & (cross_owner_slot.index_select(0, prev_a_slot) == slot)
         & (cross_owner_gen.index_select(0, prev_a_slot) == row_generations[0:1])
@@ -508,13 +610,22 @@ def _run_prefill_step(
     # Fail closed if prepending decoder_start_token_id would push the chunk past prefill_seq_len.
     needs_start_raw = (cur_pos == 0) & (t_ids[0:1] != decoder_start_token_id)
     prompt_overflow = needs_start_raw & (n_tok >= prefill_seq_len)
-    active = (
+    live_req = (
         (live_rows[0:1] > 0)
         & in_range
         & (st == 1)
         & (gen == row_generations[0:1])
-        & audio_bound
-        & (~prompt_overflow)
+    )
+    rejected_live = live_req & ((~audio_bound) | prompt_overflow)
+    active = live_req & audio_bound & (~prompt_overflow)
+
+    # Mark rejected live requests with status 3 so prefill completion reports a request-local error.
+    prev_err = req_error_code.index_select(0, slot)
+    req_status.index_copy_(
+        0, slot, torch.where(rejected_live, torch.full_like(st, 3), st)
+    )
+    req_error_code.index_copy_(
+        0, slot, torch.where(rejected_live, torch.full_like(prev_err, 5), prev_err)
     )
 
     chosen_a_slot = torch.where(active & feat_owner_ok, safe_slot, prev_a_slot)
@@ -580,7 +691,7 @@ def _run_snapshot_step(
     record_slots: int,
     state_row_capacity: int,
     row_arange_b: torch.Tensor,
-    snap_arange: torch.Tensor,
+    slot_arange: torch.Tensor,
     row_slot_ids_b: torch.Tensor,
     row_generations_b: torch.Tensor,
     live_rows: torch.Tensor,
@@ -591,6 +702,7 @@ def _run_snapshot_step(
     state_num_ops: torch.Tensor,
     req_status: torch.Tensor,
     req_generation: torch.Tensor,
+    req_error_code: torch.Tensor,
     req_consumed_tokens: torch.Tensor,
     self_kv_k: torch.Tensor,
     self_kv_v: torch.Tensor,
@@ -604,9 +716,12 @@ def _run_snapshot_step(
     snap_logits: torch.Tensor,
     snap_force_eos: torch.Tensor,
     snap_valid: torch.Tensor,
+    memory_capacity: torch.Tensor | None = None,
 ) -> None:
-    """Copy validated live decoder state into immutable snapshot rows without host sync."""
-    count = state_num_ops[0:1].long().clamp(0, b)
+    """Validate and scatter live decoder state into targeted ``STATE_ROWS`` snapshots."""
+    raw_count = state_num_ops[0:1].long()
+    bad_count = (raw_count < 0) | (raw_count > b)
+    count = raw_count.clamp(0, b)
     live_n = live_rows[0:1].long().clamp(0, b)
     req_slots = state_request_slots_b.long()
     row_slots = row_slot_ids_b.long()
@@ -614,63 +729,128 @@ def _run_snapshot_step(
     ops = state_operation_b.long()
     exp_c = state_expected_consumed_b.long()
 
+    row_in_range = (row_slots >= 0) & (row_slots < record_slots)
+    safe_row = row_slots.clamp(0, record_slots - 1)
+    row_st = req_status.index_select(0, safe_row)
+    row_gen = req_generation.index_select(0, safe_row)
+    live_row = (
+        (row_arange_b < live_n)
+        & row_in_range
+        & ((row_st == 1) | (row_st == 2))
+        & (row_gen == row_generations_b)
+    )
+
+    row_cap = (
+        memory_capacity[0:1].long().clamp(1, state_row_capacity)
+        if memory_capacity is not None
+        else torch.full((1,), state_row_capacity, device=dsts.device, dtype=torch.int64)
+    )
     req_in_range = (req_slots >= 0) & (req_slots < record_slots)
-    safe_req = req_slots.clamp(0, record_slots - 1)
-    dst_in_range = (dsts > 0) & (dsts < state_row_capacity)
-    safe_dst = dsts.clamp(0, state_row_capacity - 1)
-    st = req_status.index_select(0, safe_req)
-    gen = req_generation.index_select(0, safe_req)
-    cur_c = req_consumed_tokens.index_select(0, safe_req)
+    dst_in_range = (dsts > 0) & (dsts < row_cap)
+    safe_dst = torch.where(dst_in_range, dsts, torch.zeros_like(dsts))
+    cur_c = req_consumed_tokens.index_select(0, safe_row)
 
-    valid = (
-        (row_arange_b < count)
-        & (row_arange_b < live_n)
-        & req_in_range
-        & (req_slots == row_slots)
-        & dst_in_range
-        & (ops == 0)
-        & ((st == 1) | (st == 2))
-        & (gen == row_generations_b)
-        & (exp_c > 0)
-        & (cur_c == exp_c)
+    in_cmd_live = live_row & (row_arange_b < count)
+    same_dst_pair = (
+        in_cmd_live.unsqueeze(1)
+        & in_cmd_live.unsqueeze(0)
+        & dst_in_range.unsqueeze(1)
+        & dst_in_range.unsqueeze(0)
+        & (dsts.unsqueeze(1) == dsts.unsqueeze(0))
+        & (row_arange_b.unsqueeze(1) != row_arange_b.unsqueeze(0))
     )
-    match_sb = (snap_arange.unsqueeze(1) == safe_dst.unsqueeze(0)) & valid.unsqueeze(0)
-    write_dst = match_sb.any(dim=1) & (match_sb.sum(dim=1) == 1)
-    dst_row_idx = match_sb.to(torch.int64).argmax(dim=1)
-    src_for_dst = safe_req.index_select(0, dst_row_idx)
-    exp_for_dst = exp_c.index_select(0, dst_row_idx)
+    dup_dst = same_dst_pair.any(dim=1)
 
-    mask_kv = write_dst.view(state_row_capacity, 1, 1, 1)
+    err_code = torch.zeros_like(row_arange_b)
+    err_code = torch.where(dup_dst, torch.full_like(err_code, 4), err_code)
+    err_code = torch.where(
+        (exp_c <= 0) | (cur_c != exp_c), torch.full_like(err_code, 3), err_code
+    )
+    err_code = torch.where(
+        (~req_in_range) | (req_slots != row_slots) | (~dst_in_range),
+        torch.full_like(err_code, 2),
+        err_code,
+    )
+    err_code = torch.where(ops != 0, torch.full_like(err_code, 1), err_code)
+    err_code = torch.where(
+        bad_count | (row_arange_b >= count),
+        torch.full_like(err_code, 5),
+        err_code,
+    )
+
+    # Propagate transfer failures as 64 + err_code so completion rejects publication.
+    failed_live = live_row & (err_code != 0)
+    fail_match = (
+        (slot_arange.unsqueeze(1) == safe_row.unsqueeze(0))
+        & failed_live.unsqueeze(0)
+    )
+    slot_failed = fail_match.any(dim=1)
+    fail_row_idx = fail_match.to(torch.int64).argmax(dim=1)
+    fail_code = (64 + err_code.index_select(0, fail_row_idx)).to(req_error_code.dtype)
+    req_status.copy_(
+        torch.where(slot_failed, torch.full_like(req_status, 3), req_status)
+    )
+    req_error_code.copy_(torch.where(slot_failed, fail_code, req_error_code))
+
+    # Write only validated destination rows so concurrent host-cache transfers and null row 0 are untouched.
+    valid = live_row & (err_code == 0)
     for layer_idx in range(self_kv_k.shape[0]):
-        snap_self_kv_k[layer_idx].copy_(
-            torch.where(
-                mask_kv,
-                self_kv_k[layer_idx].index_select(0, src_for_dst),
-                snap_self_kv_k[layer_idx],
-            )
+        scatter_rows(
+            self_kv_k[layer_idx].index_select(0, safe_row),
+            safe_dst,
+            snap_self_kv_k[:, layer_idx],
+            valid,
+            memory_capacity=memory_capacity,
+            allow_zero=False,
         )
-        snap_self_kv_v[layer_idx].copy_(
-            torch.where(
-                mask_kv,
-                self_kv_v[layer_idx].index_select(0, src_for_dst),
-                snap_self_kv_v[layer_idx],
-            )
+        scatter_rows(
+            self_kv_v[layer_idx].index_select(0, safe_row),
+            safe_dst,
+            snap_self_kv_v[:, layer_idx],
+            valid,
+            memory_capacity=memory_capacity,
+            allow_zero=False,
         )
-    snap_pos_cursor.copy_(
-        torch.where(write_dst, pos_cursor.index_select(0, src_for_dst), snap_pos_cursor)
+    scatter_rows(
+        pos_cursor.index_select(0, safe_row).unsqueeze(1),
+        safe_dst,
+        snap_pos_cursor.unsqueeze(1),
+        valid,
+        memory_capacity=memory_capacity,
+        allow_zero=False,
     )
-    snap_consumed_tokens.copy_(torch.where(write_dst, exp_for_dst, snap_consumed_tokens))
-    snap_logits.copy_(
-        torch.where(
-            write_dst.unsqueeze(1),
-            last_step_logits.index_select(0, src_for_dst),
-            snap_logits,
-        )
+    scatter_rows(
+        exp_c.unsqueeze(1),
+        safe_dst,
+        snap_consumed_tokens.unsqueeze(1),
+        valid,
+        memory_capacity=memory_capacity,
+        allow_zero=False,
     )
-    snap_force_eos.copy_(
-        torch.where(write_dst, last_step_force_eos.index_select(0, src_for_dst), snap_force_eos)
+    scatter_rows(
+        last_step_logits.index_select(0, safe_row),
+        safe_dst,
+        snap_logits,
+        valid,
+        memory_capacity=memory_capacity,
+        allow_zero=False,
     )
-    snap_valid.copy_(torch.where(write_dst, torch.ones_like(snap_valid), snap_valid))
+    scatter_rows(
+        last_step_force_eos.index_select(0, safe_row).to(torch.uint8).unsqueeze(1),
+        safe_dst,
+        snap_force_eos.view(torch.uint8).unsqueeze(1),
+        valid,
+        memory_capacity=memory_capacity,
+        allow_zero=False,
+    )
+    scatter_rows(
+        torch.ones((b, 1), device=valid.device, dtype=torch.uint8),
+        safe_dst,
+        snap_valid.view(torch.uint8).unsqueeze(1),
+        valid,
+        memory_capacity=memory_capacity,
+        allow_zero=False,
+    )
 
 
 def _run_restore_step(
@@ -703,73 +883,105 @@ def _run_restore_step(
     snap_logits: torch.Tensor,
     snap_force_eos: torch.Tensor,
     snap_valid: torch.Tensor,
+    memory_capacity: torch.Tensor | None = None,
 ) -> None:
     """Validate snapshot restore commands, mark invalid rows in ``errors_b``, and restore live slots."""
     adm_count = admission_count[0:1].long().clamp(0, b)
-    cmd_count = state_num_ops[0:1].long().clamp(0, b)
+    raw_cmd_count = state_num_ops[0:1].long()
+    bad_count = (raw_cmd_count < 0) | (raw_cmd_count > b)
+    cmd_count = raw_cmd_count.clamp(0, b)
     a_slots = admission_slots_b.long()
     req_slots = state_request_slots_b.long()
     srcs = state_source_slots_b.long()
     ops = state_operation_b.long()
     exp_c = state_expected_consumed_b.long()
 
+    row_cap = (
+        memory_capacity[0:1].long().clamp(1, state_row_capacity)
+        if memory_capacity is not None
+        else torch.full((1,), state_row_capacity, device=srcs.device, dtype=torch.int64)
+    )
     live_adm_row = row_arange_b < adm_count
     a_in_range = (a_slots >= 0) & (a_slots < record_slots)
     safe_a = a_slots.clamp(0, record_slots - 1)
-    src_in_range = (srcs > 0) & (srcs < state_row_capacity)
-    safe_src = srcs.clamp(0, state_row_capacity - 1)
+    src_in_range = (srcs > 0) & (srcs < row_cap)
+    # Route invalid sources to backed null row 0 instead of a potentially unbacked high index.
+    safe_src = torch.where(src_in_range, srcs, torch.zeros_like(srcs))
     src_valid = snap_valid.index_select(0, safe_src)
     src_consumed = snap_consumed_tokens.index_select(0, safe_src)
 
-    snap_ok = (
-        (row_arange_b < cmd_count)
-        & a_in_range
-        & (req_slots == a_slots)
-        & (ops == 0)
-        & src_in_range
-        & src_valid
-        & (exp_c > 0)
-        & (src_consumed == exp_c)
+    same_slot_pair = (
+        live_adm_row.unsqueeze(1)
+        & live_adm_row.unsqueeze(0)
+        & a_in_range.unsqueeze(1)
+        & a_in_range.unsqueeze(0)
+        & (a_slots.unsqueeze(1) == a_slots.unsqueeze(0))
+        & (row_arange_b.unsqueeze(1) != row_arange_b.unsqueeze(0))
     )
-    invalid_snap = live_adm_row & (errors_b == 0) & (~snap_ok)
-    errors_b.copy_(torch.where(invalid_snap, torch.full_like(errors_b, 3), errors_b))
+    dup_slot = same_slot_pair.any(dim=1)
 
-    valid_restore = live_adm_row & (errors_b == 0) & snap_ok
+    err_code = torch.zeros_like(row_arange_b)
+    err_code = torch.where(dup_slot, torch.full_like(err_code, 4), err_code)
+    err_code = torch.where(
+        (exp_c <= 0) | (src_consumed != exp_c),
+        torch.full_like(err_code, 3),
+        err_code,
+    )
+    err_code = torch.where(
+        (~a_in_range) | (req_slots != a_slots) | (~src_in_range) | (~src_valid),
+        torch.full_like(err_code, 2),
+        err_code,
+    )
+    err_code = torch.where(ops != 0, torch.full_like(err_code, 1), err_code)
+    err_code = torch.where(
+        bad_count | (row_arange_b >= cmd_count),
+        torch.full_like(err_code, 5),
+        err_code,
+    )
+
+    # PreparedAdmission reads transfer errors from bits 8.. and maps them to 64 + err_code.
+    invalid_snap = live_adm_row & (errors_b == 0) & (err_code != 0)
+    errors_b.copy_(
+        torch.where(invalid_snap, (err_code << 8).to(errors_b.dtype), errors_b)
+    )
+
+    valid_restore = live_adm_row & (errors_b == 0) & (err_code == 0)
+    read_src = torch.where(valid_restore, safe_src, torch.zeros_like(safe_src))
     match_bs = (slot_arange.unsqueeze(1) == safe_a.unsqueeze(0)) & valid_restore.unsqueeze(0)
     slot_active = match_bs.any(dim=1) & (match_bs.sum(dim=1) == 1)
-    slot_row_idx = match_bs.to(torch.int64).argmax(dim=1)
-    src_for_slot = safe_src.index_select(0, slot_row_idx)
-    exp_for_slot = exp_c.index_select(0, slot_row_idx)
 
-    mask_kv = slot_active.view(record_slots, 1, 1, 1)
+    tmp_kv = torch.empty(
+        (b, *self_kv_k.shape[2:]),
+        device=self_kv_k.device,
+        dtype=self_kv_k.dtype,
+    )
     for layer_idx in range(self_kv_k.shape[0]):
-        self_kv_k[layer_idx].copy_(
-            torch.where(
-                mask_kv,
-                snap_self_kv_k[layer_idx].index_select(0, src_for_slot),
-                self_kv_k[layer_idx],
-            )
-        )
-        self_kv_v[layer_idx].copy_(
-            torch.where(
-                mask_kv,
-                snap_self_kv_v[layer_idx].index_select(0, src_for_slot),
-                self_kv_v[layer_idx],
-            )
-        )
-    pos_cursor.copy_(
-        torch.where(slot_active, snap_pos_cursor.index_select(0, src_for_slot), pos_cursor)
+        gather_rows(snap_self_kv_k[:, layer_idx], read_src, tmp_kv)
+        scatter_rows(tmp_kv, safe_a, self_kv_k[layer_idx], valid_restore, allow_zero=True)
+        gather_rows(snap_self_kv_v[:, layer_idx], read_src, tmp_kv)
+        scatter_rows(tmp_kv, safe_a, self_kv_v[layer_idx], valid_restore, allow_zero=True)
+    tmp_scalar = torch.empty((b, 1), device=pos_cursor.device, dtype=pos_cursor.dtype)
+    gather_rows(snap_pos_cursor.unsqueeze(1), read_src, tmp_scalar)
+    scatter_rows(tmp_scalar, safe_a, pos_cursor.unsqueeze(1), valid_restore, allow_zero=True)
+    gather_rows(snap_consumed_tokens.unsqueeze(1), read_src, tmp_scalar)
+    scatter_rows(
+        tmp_scalar, safe_a, req_consumed_tokens.unsqueeze(1), valid_restore, allow_zero=True
     )
-    req_consumed_tokens.copy_(torch.where(slot_active, exp_for_slot, req_consumed_tokens))
-    last_step_logits.copy_(
-        torch.where(
-            slot_active.unsqueeze(1),
-            snap_logits.index_select(0, src_for_slot),
-            last_step_logits,
-        )
+    tmp_logits = torch.empty(
+        (b, last_step_logits.shape[1]),
+        device=last_step_logits.device,
+        dtype=last_step_logits.dtype,
     )
-    last_step_force_eos.copy_(
-        torch.where(slot_active, snap_force_eos.index_select(0, src_for_slot), last_step_force_eos)
+    gather_rows(snap_logits, read_src, tmp_logits)
+    scatter_rows(tmp_logits, safe_a, last_step_logits, valid_restore, allow_zero=True)
+    tmp_fe = torch.empty((b, 1), device=last_step_force_eos.device, dtype=torch.uint8)
+    gather_rows(snap_force_eos.view(torch.uint8).unsqueeze(1), read_src, tmp_fe)
+    scatter_rows(
+        tmp_fe,
+        safe_a,
+        last_step_force_eos.view(torch.uint8).unsqueeze(1),
+        valid_restore,
+        allow_zero=True,
     )
     # Require a fresh, request-owned AUDIO_ENCODE before resume/decode consumes cross-KV.
     active_audio_slot.masked_fill_(slot_active, 0)
@@ -853,7 +1065,7 @@ def _session_identity(
         "max_context": config.max_context,
         "max_active": config.max_active,
         "feature_slots": max(config.feature_slots, request_capacity(config.max_active)),
-        "contract": "cohere_transcribe_2.v4",
+        "contract": "cohere_transcribe_2.v6",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -890,26 +1102,28 @@ def prepare(
         max_context=max_ctx,
     )
 
+    state_layout = cohere_state_layout(cfg, max_ctx=max_ctx)
+    state_storage = StateStorage.allocate(
+        state_layout,
+        state_row_capacity,
+        device,
+        storage=core_storage,
+        maximum_slots=state_row_capacity,
+        backed_slots=state_row_capacity,
+    )
+    state_pool = state_storage.backing
+    kv_page_maximum = expected_kv_page_maximum(cfg, max_active, max_context=max_ctx)
     if core_storage is not None:
-        state_pool = core_storage.device_allocate(
-            "continuations",
-            (state_row_capacity, 512),
-            torch.uint8,
-            group="STATE_ROWS",
-            maximum=state_row_capacity,
-            units=state_row_capacity,
-        )
         kv_pages = core_storage.device_allocate(
             "kv_pages",
-            (pages, 1024),
+            (pages, KV_PAGE_BYTES),
             torch.uint8,
             group="KV_PAGES",
-            maximum=max(4096, pages),
+            maximum=kv_page_maximum,
             units=pages,
         )
     else:
-        state_pool = torch.zeros((state_row_capacity, 512), device=device, dtype=torch.uint8)
-        kv_pages = torch.zeros((pages, 1024), device=device, dtype=torch.uint8)
+        kv_pages = torch.zeros((pages, KV_PAGE_BYTES), device=device, dtype=torch.uint8)
 
     transient_ctx = core_storage.transient if core_storage is not None else nullcontext
     alloc_fn = persistent_empty if core_storage is not None else None
@@ -1021,24 +1235,14 @@ def prepare(
     )
     self_kv_v = torch.zeros_like(self_kv_k)
 
-    snap_self_kv_k = torch.zeros(
-        (
-            cfg.decoder.num_hidden_layers,
-            state_row_capacity,
-            cfg.decoder.num_key_value_heads,
-            max_ctx + 1,
-            cfg.decoder.head_dim,
-        ),
-        device=device,
-        dtype=torch.bfloat16,
-    )
-    snap_self_kv_v = torch.zeros_like(snap_self_kv_k)
-    snap_pos_cursor = torch.zeros(state_row_capacity, device=device, dtype=torch.int64)
-    snap_consumed_tokens = torch.zeros(state_row_capacity, device=device, dtype=torch.int64)
-    snap_logits = torch.zeros((state_row_capacity, vocab), device=device, dtype=torch.float32)
-    snap_force_eos = torch.zeros(state_row_capacity, device=device, dtype=torch.bool)
-    snap_valid = torch.zeros(state_row_capacity, device=device, dtype=torch.bool)
-    snap_arange = torch.arange(state_row_capacity, device=device, dtype=torch.int64)
+    # Snapshot regions are zero-copy views into the Helios-managed STATE_ROWS backing.
+    snap_self_kv_k = state_storage.region("self_kv_k")
+    snap_self_kv_v = state_storage.region("self_kv_v")
+    snap_pos_cursor = state_storage.region("pos_cursor").squeeze(1)
+    snap_consumed_tokens = state_storage.region("consumed_tokens").squeeze(1)
+    snap_logits = state_storage.region("last_step_logits")
+    snap_force_eos = state_storage.region("last_step_force_eos").squeeze(1)
+    snap_valid = state_storage.region("valid").squeeze(1)
 
     pos_cursor = torch.zeros(record_slots, device=device, dtype=torch.int64)
     active_audio_slot = torch.zeros(record_slots, device=device, dtype=torch.int64)
@@ -1120,7 +1324,8 @@ def prepare(
         snap_comp.prepare()
         snapshots[b] = snap_comp
 
-    memory_capacity = torch.tensor([state_row_capacity, pages], device=device, dtype=torch.int64)
+    memory_capacity = state_storage.memory_capacity
+    memory_capacity[1] = pages
     _record_numeric_buffers(
         decoder_start_token,
         eos_only_logits,
@@ -1134,12 +1339,6 @@ def prepare(
         prefill_sample_enabled,
         last_step_logits,
         last_step_force_eos,
-        snap_pos_cursor,
-        snap_consumed_tokens,
-        snap_logits,
-        snap_force_eos,
-        snap_valid,
-        snap_arange,
         audio_live_rows,
         row_arange,
         slot_arange,
@@ -1218,6 +1417,7 @@ def prepare(
                 snap_logits=snap_logits,
                 snap_force_eos=snap_force_eos,
                 snap_valid=snap_valid,
+                memory_capacity=memory_capacity,
             )
             adm.apply(errors)
 
@@ -1239,7 +1439,7 @@ def prepare(
                 record_slots=record_slots,
                 state_row_capacity=state_row_capacity,
                 row_arange_b=rows_idx,
-                snap_arange=snap_arange,
+                slot_arange=slot_arange,
                 row_slot_ids_b=row_slots_b,
                 row_generations_b=row_gens_b,
                 live_rows=live_rows,
@@ -1250,6 +1450,7 @@ def prepare(
                 state_num_ops=state_cmds.num_ops,
                 req_status=req_state.status,
                 req_generation=req_state.generation,
+                req_error_code=req_state.error_code,
                 req_consumed_tokens=req_state.consumed_tokens,
                 self_kv_k=self_kv_k,
                 self_kv_v=self_kv_v,
@@ -1263,6 +1464,7 @@ def prepare(
                 snap_logits=snap_logits,
                 snap_force_eos=snap_force_eos,
                 snap_valid=snap_valid,
+                memory_capacity=memory_capacity,
             )
             snap_comp()
 
@@ -1286,6 +1488,7 @@ def prepare(
             audio_live_rows=audio_live_rows,
             req_status=req_state.status,
             req_generation=req_state.generation,
+            req_error_code=req_state.error_code,
             cross_kv_k=cross_kv_k,
             cross_kv_v=cross_kv_v,
             cross_enc_lengths=cross_enc_lengths,
@@ -1321,6 +1524,7 @@ def prepare(
             prefill_sample_enabled=prefill_sample_enabled,
             req_status=req_state.status,
             req_generation=req_state.generation,
+            req_error_code=req_state.error_code,
             req_consumed_tokens=req_state.consumed_tokens,
             request_pending_token=request_pending_token,
             pos_cursor=pos_cursor,
@@ -1612,13 +1816,7 @@ def prepare(
     cross_kv_v.zero_()
     self_kv_k.zero_()
     self_kv_v.zero_()
-    snap_self_kv_k.zero_()
-    snap_self_kv_v.zero_()
-    snap_pos_cursor.zero_()
-    snap_consumed_tokens.zero_()
-    snap_logits.zero_()
-    snap_force_eos.zero_()
-    snap_valid.zero_()
+    state_pool.zero_()
     torch.cuda.synchronize(device)
     release_unused()
 
@@ -1678,13 +1876,6 @@ def prepare(
                 [
                     self_kv_k,
                     self_kv_v,
-                    snap_self_kv_k,
-                    snap_self_kv_v,
-                    snap_pos_cursor,
-                    snap_consumed_tokens,
-                    snap_logits,
-                    snap_force_eos,
-                    snap_valid,
                     cross_kv_k,
                     cross_kv_v,
                     cross_enc_lengths,
@@ -1719,17 +1910,11 @@ def prepare(
             sampling_workspace,
             row_arange,
             slot_arange,
-            snap_arange,
             prepared_audio_completion,
             self_kv_k,
             self_kv_v,
-            snap_self_kv_k,
-            snap_self_kv_v,
-            snap_pos_cursor,
-            snap_consumed_tokens,
-            snap_logits,
-            snap_force_eos,
-            snap_valid,
+            state_storage,
+            state_pool,
             cross_kv_k,
             cross_kv_v,
             cross_enc_lengths,

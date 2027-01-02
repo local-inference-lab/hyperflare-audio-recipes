@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import jinja2
@@ -16,6 +18,9 @@ import pytest
 import torch
 from google.protobuf import json_format
 from ignition.components.capacity import request_capacity
+from ignition.components.state import StateStorage
+from ignition.declaration import RankCosts
+from ignition.parameters import ParameterContext
 from ignition.planning import Gpu, plan
 from ignition.preparation import runtime_core_pb2 as p
 from ignition.preparation.execution import GraphSignature
@@ -41,7 +46,9 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.bootstrap import (
     build_frontend_settings,
     build_model_contract,
     build_server_names,
+    cohere_state_layout,
     expected_input_buffer_shapes,
+    expected_kv_page_maximum,
     expected_state_row_capacity,
     runtime_assets,
 )
@@ -79,6 +86,7 @@ from hyperflare_audio_recipes.recipes.cohere_transcribe_2.recipe import (
     DEFAULT_MAX_TOKENS_OFFSET,
     DEFAULT_MAX_TOKENS_PER_SECOND,
     EOS_TOKEN_ID,
+    KV_PAGE_BYTES,
     MAX_CONCURRENCY_LIMIT,
     MAX_CONTEXT_TOKENS,
     MAX_GENERATION_TOKENS,
@@ -425,7 +433,7 @@ def test_registry_aliases_revisions_and_rank_costs():
     costs_nano = recipe_nano.ranks[1]
     assert costs_2b.state_row_bytes > costs_nano.state_row_bytes
     assert costs_2b.graph_bytes > costs_nano.graph_bytes
-    assert costs_2b.page_bytes == costs_nano.page_bytes == 1024
+    assert costs_2b.page_bytes == costs_nano.page_bytes == KV_PAGE_BYTES
 
 
 def test_config_defaults_and_synthetic_checkpoint_parsing(tmp_path: Path):
@@ -798,9 +806,10 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
         CohereTranscribe2Config.default_nano(),
     ):
         pages = MAX_CONTEXT_TOKENS // PAGE_TOKENS
-        kv_pages = torch.zeros((pages, 1024), dtype=torch.uint8)
+        state_row_bytes = cohere_state_layout(cfg).row_bytes
+        kv_pages = torch.zeros((pages, KV_PAGE_BYTES), dtype=torch.uint8)
         buffers = {
-            "state_pool": torch.zeros((2, 512), dtype=torch.uint8),
+            "state_pool": torch.zeros((2, state_row_bytes), dtype=torch.uint8),
             "request_pending_token": torch.zeros((1,), dtype=torch.int32),
         }
         contract_dict = build_model_contract(
@@ -812,6 +821,8 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
         msg = json_format.ParseDict(
             contract_dict, p.ModelContract(), ignore_unknown_fields=False
         )
+        assert msg.cache.regions[0].storage.nbytes == state_row_bytes
+        assert msg.cache.regions[0].storage.stride == state_row_bytes
         assert msg.audio_input.sample_rate == 16_000
         assert msg.audio_input.channels == 1
         assert msg.audio_input.max_samples == 560_000
@@ -871,14 +882,15 @@ def test_dedicated_asr_contract_and_protobuf_round_trip(tmp_path: Path):
     for max_active, expected_graphs in ((1, 7), (8, 27), (16, 32)):
         pages = MAX_CONTEXT_TOKENS // PAGE_TOKENS
         alt_signatures = _make_signatures(max_active)
+        state_row_bytes = cohere_state_layout(cfg_nano).row_bytes
         contract_dict = build_model_contract(
             cfg_nano,
             signatures=alt_signatures,
             buffers={
-                "state_pool": torch.zeros((2, 512), dtype=torch.uint8),
+                "state_pool": torch.zeros((2, state_row_bytes), dtype=torch.uint8),
                 "request_pending_token": torch.zeros((1,), dtype=torch.int32),
             },
-            kv_pages=torch.zeros((pages, 1024), dtype=torch.uint8),
+            kv_pages=torch.zeros((pages, KV_PAGE_BYTES), dtype=torch.uint8),
         )
         msg = json_format.ParseDict(
             contract_dict, p.ModelContract(), ignore_unknown_fields=False
@@ -1335,6 +1347,19 @@ def test_input_buffer_geometry_covers_all_concurrency_settings():
         "state_expected_consumed": torch.int64,
         "state_num_ops": torch.int32,
     }
+    for cfg in (
+        CohereTranscribe2Config.default_2b(),
+        CohereTranscribe2Config.default_nano(),
+    ):
+        for max_active in range(1, MAX_CONCURRENCY_LIMIT + 1):
+            required_alias_bytes = (
+                expected_state_row_capacity(max_active) * cohere_state_layout(cfg).row_bytes
+                + 8 * 1024 * 1024
+            )
+            kv_page_max = expected_kv_page_maximum(cfg, max_active)
+            assert kv_page_max * KV_PAGE_BYTES >= required_alias_bytes
+            assert kv_page_max >= max_active * math.ceil(8192 / PAGE_TOKENS)
+            assert kv_page_max >= 4096
     for prefill_chunk in (64, 512):
         for max_active in range(1, MAX_CONCURRENCY_LIMIT + 1):
             rec_slots = request_capacity(max_active)
@@ -1349,9 +1374,12 @@ def test_input_buffer_geometry_covers_all_concurrency_settings():
                 name: torch.zeros(shape, dtype=dtypes[name])
                 for name, shape in shapes.items()
             }
-            buffers["state_pool"] = torch.zeros((state_row_capacity, 512), dtype=torch.uint8)
+            buffers["state_pool"] = torch.zeros(
+                (state_row_capacity, cohere_state_layout(cfg_nano).row_bytes),
+                dtype=torch.uint8,
+            )
             buffers["request_pending_token"] = torch.zeros((rec_slots,), dtype=torch.int32)
-            kv_pages = torch.zeros((max_active * pages_per_seq, 1024), dtype=torch.uint8)
+            kv_pages = torch.zeros((max_active * pages_per_seq, KV_PAGE_BYTES), dtype=torch.uint8)
             signatures = _make_signatures(max_active, prefill_chunk=prefill_chunk)
             contract_dict = build_model_contract(
                 cfg_nano,
@@ -1475,6 +1503,8 @@ def test_cli_export_help_prefill_chunk_range(alias: str):
 
 
 def test_meta_model_folded_bf16_device_bytes_and_planner():
+    from dataclasses import dataclass
+
     mib = 1024**2
     gpu = Gpu(
         index=0,
@@ -1484,6 +1514,7 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
         free_bytes=32 * 1024**3,
         capability=(12, 0),
     )
+    # Measured allocations from planner_vs_measured_v5.json keyed by (max_concurrency, prefill_chunk).
     cases = (
         (
             CohereTranscribe2Config.default_2b(),
@@ -1491,8 +1522,11 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
             1_648,
             4_251_808_768,
             8,
-            {8: 4_636 * mib, 16: 4_934 * mib},
-            {16: 667 * mib},
+            {
+                (8, 64): (4_638.0, 447.0),
+                (16, 64): (4_936.0, 667.0),
+                (16, 512): (4_936.0, 667.0),
+            },
         ),
         (
             CohereTranscribe2Config.default_nano(),
@@ -1500,8 +1534,11 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
             832,
             885_000_192,
             4,
-            {3: 1_242 * mib, 8: 1_270 * mib, 16: 1_330 * mib},
-            {},
+            {
+                (3, 64): (1_244.0, 327.5),
+                (8, 64): (1_272.0, 327.5),
+                (16, 64): (1_332.0, 345.5),
+            },
         ),
     )
     for (
@@ -1510,8 +1547,7 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
         expected_params,
         expected_bytes,
         dec_layers,
-        measured_fixed_mib,
-        measured_graph_mib,
+        measured_v5,
     ) in cases:
         with torch.device("meta"):
             encoder = CohereAudioEncoder(cfg)
@@ -1531,10 +1567,10 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
             DEFAULT_FEATURE_SLOTS * 2 * dec_layers * 8 * COHERE_MAX_ENCODER_FRAMES * 128 * 2
         )
         costs = recipe.ranks[1]
-        # Covers both live and snapshot self-KV rows plus logits and request state.
-        assert costs.state_row_bytes >= 2 * expected_self_kv
+        # Covers both live self-KV and one cohere_state_layout StateStorage row.
+        assert costs.state_row_bytes >= expected_self_kv + cohere_state_layout(cfg).row_bytes
         assert costs.graph_bytes >= expected_cross_kv
-        assert costs.page_bytes == 1024
+        assert costs.page_bytes == KV_PAGE_BYTES
 
         for prefill_chunk in (64, 512):
             for max_conc in (1, 3, 8, 16):
@@ -1549,22 +1585,42 @@ def test_meta_model_folded_bf16_device_bytes_and_planner():
                 )
                 assert planned.weights_bytes == expected_bytes
                 assert planned.graph_bytes >= expected_cross_kv
-                if max_conc in measured_graph_mib:
-                    assert planned.graph_bytes > measured_graph_mib[max_conc], (
+                if (max_conc, prefill_chunk) in measured_v5:
+                    meas_fixed_mib, meas_graph_mib = measured_v5[(max_conc, prefill_chunk)]
+                    assert planned.fixed_bytes > meas_fixed_mib * mib, (
                         recipe.name,
                         max_conc,
                         prefill_chunk,
-                        planned.graph_bytes,
-                        measured_graph_mib[max_conc],
+                        planned.fixed_bytes / mib,
+                        meas_fixed_mib,
                     )
-                if max_conc in measured_fixed_mib:
-                    assert planned.fixed_bytes > measured_fixed_mib[max_conc], (
+                    assert planned.graph_bytes > meas_graph_mib * mib, (
                         recipe.name,
                         max_conc,
                         prefill_chunk,
-                        planned.fixed_bytes,
-                        measured_fixed_mib[max_conc],
+                        planned.graph_bytes / mib,
+                        meas_graph_mib,
                     )
+
+    @dataclass(frozen=True)
+    class _Reduced2BPoolParams(CohereTranscribe2Parameters):
+        def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+            is_2b = context.recipe is not None and context.recipe.name == "cohere_transcribe_2_2b"
+            per_stream_pool = (0 if is_2b else 12) * mib
+            prefill_extra = ((self.prefill_chunk - PAGE_TOKENS) // PAGE_TOKENS) * 32 * mib
+            return replace(
+                costs,
+                graph_bytes=costs.graph_bytes + self.max_concurrency * per_stream_pool + prefill_extra,
+            )
+
+    underestimated = plan(
+        RECIPE_2B,
+        RECIPE_2B.checkpoints[0],
+        (gpu,),
+        parameters=_Reduced2BPoolParams(max_concurrency=16, prefill_chunk=64),
+    )
+    assert underestimated.fixed_bytes / mib < 4_936.0
+    assert underestimated.graph_bytes / mib < 667.0
 
 
 def test_commit_audio_encode_state_isolation():
@@ -1630,6 +1686,7 @@ def test_commit_audio_encode_state_isolation():
             "audio_live_rows": torch.tensor([1], dtype=torch.int32),
             "req_status": torch.tensor([0, 1, 0, 0], dtype=torch.int32),
             "req_generation": torch.tensor([0, 7, 0, 0], dtype=torch.int64),
+            "req_error_code": torch.zeros(record_slots, dtype=torch.int32),
             "cross_kv_k": cross_k,
             "cross_kv_v": cross_v,
             "cross_enc_lengths": cross_len,
@@ -1642,6 +1699,8 @@ def test_commit_audio_encode_state_isolation():
             "feature_slots": feature_slots,
         }
         kwargs.update(overrides)
+        orig_status = kwargs["req_status"].clone()
+        orig_err = kwargs["req_error_code"].clone()
         _commit_audio_encode_state(**kwargs)
         assert torch.equal(cross_k, orig[0]), overrides
         assert torch.equal(cross_v, orig[1]), overrides
@@ -1651,6 +1710,12 @@ def test_commit_audio_encode_state_isolation():
         assert torch.equal(owner_gen, orig[5]), overrides
         assert torch.equal(active_audio_slot, orig[6]), overrides
         assert torch.equal(has_audio_slot, orig[7]), overrides
+        if "audio_feature_slot" in overrides:
+            assert int(kwargs["req_status"][1].item()) == 3, overrides
+            assert int(kwargs["req_error_code"][1].item()) == 5, overrides
+        else:
+            assert torch.equal(kwargs["req_status"], orig_status), overrides
+            assert torch.equal(kwargs["req_error_code"], orig_err), overrides
 
     for length, expected_flag in ((319, False), (320, True)):
         (
@@ -1673,6 +1738,8 @@ def test_commit_audio_encode_state_isolation():
             active_audio_slot.clone(),
             has_audio_slot.clone(),
         )
+        req_status = torch.tensor([0, 1, 0, 0], dtype=torch.int32)
+        req_error_code = torch.zeros(record_slots, dtype=torch.int32)
         _commit_audio_encode_state(
             ck=ck,
             cv=cv,
@@ -1682,8 +1749,9 @@ def test_commit_audio_encode_state_isolation():
             audio_generation=torch.tensor([7], dtype=torch.int64),
             audio_feature_slot=torch.tensor([1], dtype=torch.int32),
             audio_live_rows=torch.tensor([1], dtype=torch.int32),
-            req_status=torch.tensor([0, 1, 0, 0], dtype=torch.int32),
+            req_status=req_status,
             req_generation=torch.tensor([0, 7, 0, 0], dtype=torch.int64),
+            req_error_code=req_error_code,
             cross_kv_k=cross_k,
             cross_kv_v=cross_v,
             cross_enc_lengths=cross_len,
@@ -1695,6 +1763,8 @@ def test_commit_audio_encode_state_isolation():
             record_slots=record_slots,
             feature_slots=feature_slots,
         )
+        assert int(req_status[1].item()) == 1
+        assert int(req_error_code[1].item()) == 0
         assert torch.equal(cross_k[1], ck[0])
         assert torch.equal(cross_v[1], cv[0])
         assert int(cross_len[1].item()) == 2
@@ -1713,6 +1783,155 @@ def test_commit_audio_encode_state_isolation():
         for untouched_req in (0, 2, 3):
             assert int(active_audio_slot[untouched_req].item()) == int(orig[6][untouched_req].item())
             assert bool(has_audio_slot[untouched_req].item()) is bool(orig[7][untouched_req].item())
+
+    # Active-owner conflict rejects the second live request without mutating slot 0;
+    # retirement via status=2 or generation bump allows legitimate reuse.
+    (
+        cross_k,
+        cross_v,
+        cross_len,
+        cross_valid,
+        owner_slot,
+        owner_gen,
+        active_audio_slot,
+        has_audio_slot,
+    ) = _make_state()
+    req_status = torch.tensor([1, 1, 0, 0], dtype=torch.int32)
+    req_generation = torch.tensor([1, 2, 0, 0], dtype=torch.int64)
+    req_error_code = torch.zeros(record_slots, dtype=torch.int32)
+    ck_other = torch.full_like(ck, 11.0)
+    cv_other = torch.full_like(cv, 13.0)
+    _commit_audio_encode_state(
+        ck=ck,
+        cv=cv,
+        valid_enc_frames=enc_frames,
+        audio_length=torch.tensor([16_000], dtype=torch.int32),
+        audio_slot=torch.tensor([0], dtype=torch.int32),
+        audio_generation=torch.tensor([1], dtype=torch.int64),
+        audio_feature_slot=torch.tensor([0], dtype=torch.int32),
+        audio_live_rows=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        cross_kv_k=cross_k,
+        cross_kv_v=cross_v,
+        cross_enc_lengths=cross_len,
+        cross_audio_valid=cross_valid,
+        cross_owner_slot=owner_slot,
+        cross_owner_gen=owner_gen,
+        active_audio_slot=active_audio_slot,
+        has_audio_slot=has_audio_slot,
+        record_slots=record_slots,
+        feature_slots=feature_slots,
+    )
+    slot0_snapshot = (
+        cross_k[0].clone(),
+        cross_v[0].clone(),
+        cross_len[0].clone(),
+        cross_valid[0].clone(),
+        owner_slot[0].clone(),
+        owner_gen[0].clone(),
+    )
+    _commit_audio_encode_state(
+        ck=ck_other,
+        cv=cv_other,
+        valid_enc_frames=torch.tensor([3], dtype=torch.int64),
+        audio_length=torch.tensor([16_000], dtype=torch.int32),
+        audio_slot=torch.tensor([1], dtype=torch.int32),
+        audio_generation=torch.tensor([2], dtype=torch.int64),
+        audio_feature_slot=torch.tensor([0], dtype=torch.int32),
+        audio_live_rows=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        cross_kv_k=cross_k,
+        cross_kv_v=cross_v,
+        cross_enc_lengths=cross_len,
+        cross_audio_valid=cross_valid,
+        cross_owner_slot=owner_slot,
+        cross_owner_gen=owner_gen,
+        active_audio_slot=active_audio_slot,
+        has_audio_slot=has_audio_slot,
+        record_slots=record_slots,
+        feature_slots=feature_slots,
+    )
+    assert int(req_status[1].item()) == 3
+    assert int(req_error_code[1].item()) == 5
+    assert int(req_status[0].item()) == 1
+    assert int(req_error_code[0].item()) == 0
+    assert torch.equal(cross_k[0], slot0_snapshot[0])
+    assert torch.equal(cross_v[0], slot0_snapshot[1])
+    assert int(cross_len[0].item()) == int(slot0_snapshot[2].item())
+    assert bool(cross_valid[0].item()) is bool(slot0_snapshot[3].item())
+    assert int(owner_slot[0].item()) == 0
+    assert int(owner_gen[0].item()) == 1
+
+    # Retire slot 0 as finished (status=2) -> slot 1 can reuse feature slot 0.
+    req_status[0] = 2
+    req_status[1] = 1
+    req_error_code[1] = 0
+    _commit_audio_encode_state(
+        ck=ck_other,
+        cv=cv_other,
+        valid_enc_frames=torch.tensor([3], dtype=torch.int64),
+        audio_length=torch.tensor([16_000], dtype=torch.int32),
+        audio_slot=torch.tensor([1], dtype=torch.int32),
+        audio_generation=torch.tensor([2], dtype=torch.int64),
+        audio_feature_slot=torch.tensor([0], dtype=torch.int32),
+        audio_live_rows=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        cross_kv_k=cross_k,
+        cross_kv_v=cross_v,
+        cross_enc_lengths=cross_len,
+        cross_audio_valid=cross_valid,
+        cross_owner_slot=owner_slot,
+        cross_owner_gen=owner_gen,
+        active_audio_slot=active_audio_slot,
+        has_audio_slot=has_audio_slot,
+        record_slots=record_slots,
+        feature_slots=feature_slots,
+    )
+    assert int(req_status[1].item()) == 1
+    assert int(req_error_code[1].item()) == 0
+    assert int(owner_slot[0].item()) == 1
+    assert int(owner_gen[0].item()) == 2
+    assert torch.equal(cross_k[0], ck_other[0])
+
+    # Retire slot 1 via cancellation + generation bump (status stays 1, generation advances).
+    req_generation[1] = 5
+    req_status[2] = 1
+    req_generation[2] = 9
+    req_error_code[2] = 0
+    _commit_audio_encode_state(
+        ck=ck,
+        cv=cv,
+        valid_enc_frames=enc_frames,
+        audio_length=torch.tensor([16_000], dtype=torch.int32),
+        audio_slot=torch.tensor([2], dtype=torch.int32),
+        audio_generation=torch.tensor([9], dtype=torch.int64),
+        audio_feature_slot=torch.tensor([0], dtype=torch.int32),
+        audio_live_rows=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        cross_kv_k=cross_k,
+        cross_kv_v=cross_v,
+        cross_enc_lengths=cross_len,
+        cross_audio_valid=cross_valid,
+        cross_owner_slot=owner_slot,
+        cross_owner_gen=owner_gen,
+        active_audio_slot=active_audio_slot,
+        has_audio_slot=has_audio_slot,
+        record_slots=record_slots,
+        feature_slots=feature_slots,
+    )
+    assert int(req_status[2].item()) == 1
+    assert int(req_error_code[2].item()) == 0
+    assert int(owner_slot[0].item()) == 2
+    assert int(owner_gen[0].item()) == 9
+    assert torch.equal(cross_k[0], ck[0])
 
 
 def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path: Path):
@@ -1751,6 +1970,7 @@ def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path:
         return {
             "req_status": torch.tensor([0, 1, 0, 0], dtype=torch.int32),
             "req_generation": torch.tensor([0, 3, 0, 0], dtype=torch.int64),
+            "req_error_code": torch.zeros(record_slots, dtype=torch.int32),
             "req_consumed_tokens": torch.zeros(record_slots, dtype=torch.int64),
             "request_pending_token": torch.full((record_slots,), 11, dtype=torch.int64),
             "pos_cursor": torch.zeros(record_slots, dtype=torch.int64),
@@ -1808,6 +2028,8 @@ def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path:
         _invoke(s1, tok_list=[7, 4, 5], n_tok=3, feat_slot=bad_feat)
         assert torch.equal(s1["logits_buf"][0:1], eos_only_logits[0:1])
         assert int(s1["prefill_sample_enabled"][0].item()) == 0
+        assert int(s1["req_status"][1].item()) == 3
+        assert int(s1["req_error_code"][1].item()) == 5
         for key in (
             "pos_cursor",
             "req_consumed_tokens",
@@ -1834,6 +2056,8 @@ def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path:
     _invoke(s_short, tok_list=[7, 4, 5], n_tok=3, feat_slot=1)
     assert torch.equal(s_short["logits_buf"][0:1], eos_only_logits[0:1])
     assert int(s_short["prefill_sample_enabled"][0].item()) == 1
+    assert int(s_short["req_status"][1].item()) == 1
+    assert int(s_short["req_error_code"][1].item()) == 0
     assert bool(s_short["last_step_force_eos"][1].item()) is True
 
     # 3. Prompt overflow (cur_pos == 0, missing start token, n_tok == prefill_chunk) fails closed.
@@ -1842,6 +2066,8 @@ def test_run_prefill_step_isolation_short_clip_overflow_and_multichunk(tmp_path:
     _invoke(s_ovf, tok_list=list(range(2, 2 + prefill_chunk)), n_tok=prefill_chunk, feat_slot=1)
     assert torch.equal(s_ovf["logits_buf"][0:1], eos_only_logits[0:1])
     assert int(s_ovf["prefill_sample_enabled"][0].item()) == 0
+    assert int(s_ovf["req_status"][1].item()) == 3
+    assert int(s_ovf["req_error_code"][1].item()) == 5
     for key in (
         "pos_cursor",
         "req_consumed_tokens",
@@ -1903,6 +2129,7 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
         state = {
             "req_status": torch.tensor([1, 1, 0, 0], dtype=torch.int32),
             "req_generation": torch.tensor([1, 2, 0, 0], dtype=torch.int64),
+            "req_error_code": torch.zeros(record_slots, dtype=torch.int32),
             "req_consumed_tokens": torch.zeros(record_slots, dtype=torch.int64),
             "request_pending_token": torch.full((record_slots,), -1, dtype=torch.int64),
             "pos_cursor": torch.zeros(record_slots, dtype=torch.int64),
@@ -1948,6 +2175,7 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
                 audio_live_rows=torch.tensor([1], dtype=torch.int32),
                 req_status=state["req_status"],
                 req_generation=state["req_generation"],
+                req_error_code=state["req_error_code"],
                 cross_kv_k=state["cross_kv_k"],
                 cross_kv_v=state["cross_kv_v"],
                 cross_enc_lengths=state["cross_enc_lengths"],
@@ -1961,7 +2189,7 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
             )
         return state
 
-    def _prefill_req1(state, *, tok_list, n_tok, feat_slot, row_gen=2):
+    def _prefill_req1(state, *, tok_list, n_tok, feat_slot, row_gen=2, live_rows_val=1):
         t = torch.zeros(prefill_chunk, dtype=torch.int32)
         t[: len(tok_list)] = torch.tensor(tok_list, dtype=torch.int32)
         _run_prefill_step(
@@ -1977,7 +2205,7 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
             feature_slots=feature_slots,
             row_slot_ids=torch.tensor([1, 0, 0, 0], dtype=torch.int32),
             row_generations=torch.tensor([row_gen, 0, 0, 0], dtype=torch.int64),
-            live_rows=torch.tensor([1], dtype=torch.int32),
+            live_rows=torch.tensor([live_rows_val], dtype=torch.int32),
             token_ids=t,
             query_lengths=torch.tensor([n_tok, 1, 1, 1], dtype=torch.int32),
             audio_feature_slots=torch.tensor([feat_slot, 0, 0, 0], dtype=torch.int32),
@@ -1986,13 +2214,35 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
             **state,
         )
 
-    # Foreign feature slot 0, stale generation, and invalid -1 must gate sampling and leave state untouched.
-    for feat_slot, row_gen in ((0, 2), (1, 99), (-1, 2)):
+    # Foreign feature slot 0, invalid -1, and out-of-range mark live request error=5;
+    # stale generation and inactive rows leave resident owner status untouched.
+    for feat_slot, row_gen, live_rows_val, expect_live_reject in (
+        (0, 2, 1, True),
+        (-1, 2, 1, True),
+        (feature_slots, 2, 1, True),
+        (1, 99, 1, False),
+        (1, 2, 0, False),
+    ):
         st = _make_committed_state()
         snap = {k: v.clone() for k, v in st.items()}
-        _prefill_req1(st, tok_list=[7, 4, 5, 10, 12], n_tok=5, feat_slot=feat_slot, row_gen=row_gen)
+        _prefill_req1(
+            st,
+            tok_list=[7, 4, 5, 10, 12],
+            n_tok=5,
+            feat_slot=feat_slot,
+            row_gen=row_gen,
+            live_rows_val=live_rows_val,
+        )
         assert int(st["prefill_sample_enabled"][0].item()) == 0
-        assert torch.equal(st["logits_buf"][0:1], eos_only_logits[0:1])
+        if expect_live_reject:
+            assert torch.equal(st["logits_buf"][0:1], eos_only_logits[0:1])
+            assert int(st["req_status"][1].item()) == 3
+            assert int(st["req_error_code"][1].item()) == 5
+        else:
+            if row_gen != 2:
+                assert torch.equal(st["logits_buf"][0:1], eos_only_logits[0:1])
+            assert int(st["req_status"][1].item()) == 1
+            assert int(st["req_error_code"][1].item()) == 0
         for key in (
             "pos_cursor",
             "req_consumed_tokens",
@@ -2001,7 +2251,7 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
             "last_step_logits",
             "last_step_force_eos",
         ):
-            assert torch.equal(st[key], snap[key]), (feat_slot, row_gen, key)
+            assert torch.equal(st[key], snap[key]), (feat_slot, row_gen, live_rows_val, key)
 
         if feat_slot == 0:
             st_mod = _make_committed_state()
@@ -2010,10 +2260,12 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
             _prefill_req1(st_mod, tok_list=[7, 4, 5, 10, 12], n_tok=5, feat_slot=0, row_gen=2)
             assert torch.equal(st_mod["logits_buf"][0:1], st["logits_buf"][0:1])
 
-    # Valid feature slot 1 and continuation with -1 enable sampling and match reference logits.
+    # Valid feature slot 1 enables sampling and matches reference logits.
     st_valid = _make_committed_state()
     _prefill_req1(st_valid, tok_list=[7, 4, 5, 10, 12], n_tok=5, feat_slot=1, row_gen=2)
     assert int(st_valid["prefill_sample_enabled"][0].item()) == 1
+    assert int(st_valid["req_status"][1].item()) == 1
+    assert int(st_valid["req_error_code"][1].item()) == 0
     assert int(st_valid["pos_cursor"][1].item()) == 6
     assert int(st_valid["req_consumed_tokens"][1].item()) == 5
     ref_k = torch.zeros(
@@ -2036,11 +2288,39 @@ def test_feature_slot_ownership_and_prefill_sampler_gating(tmp_path: Path):
     )
     assert torch.allclose(st_valid["logits_buf"][0:1], ref_logits, atol=1e-5)
 
-    # Continuation with -1 stays bound to owned feature slot 1 and keeps sampling enabled.
-    _prefill_req1(st_valid, tok_list=[13, 14, 15], n_tok=3, feat_slot=-1, row_gen=2)
-    assert int(st_valid["prefill_sample_enabled"][0].item()) == 1
-    assert int(st_valid["pos_cursor"][1].item()) == 9
-    assert int(st_valid["req_consumed_tokens"][1].item()) == 8
+    # Continuation rejects foreign (0), out-of-range, and -2 indices without mutating state.
+    for bad_cont_feat in (0, feature_slots, -2):
+        st_bad_cont = {k: v.clone() for k, v in st_valid.items()}
+        _prefill_req1(
+            st_bad_cont,
+            tok_list=[13, 14, 15],
+            n_tok=3,
+            feat_slot=bad_cont_feat,
+            row_gen=2,
+        )
+        assert int(st_bad_cont["prefill_sample_enabled"][0].item()) == 0
+        assert int(st_bad_cont["req_status"][1].item()) == 3
+        assert int(st_bad_cont["req_error_code"][1].item()) == 5
+        assert int(st_bad_cont["pos_cursor"][1].item()) == 6
+        assert int(st_bad_cont["req_consumed_tokens"][1].item()) == 5
+        assert torch.equal(st_bad_cont["self_kv_k"], st_valid["self_kv_k"])
+        assert torch.equal(st_bad_cont["self_kv_v"], st_valid["self_kv_v"])
+
+    # Continuation accepts sentinel -1 and explicit owned slot 1 with identical logits.
+    st_cont_neg1 = {k: v.clone() for k, v in st_valid.items()}
+    _prefill_req1(st_cont_neg1, tok_list=[13, 14, 15], n_tok=3, feat_slot=-1, row_gen=2)
+    assert int(st_cont_neg1["prefill_sample_enabled"][0].item()) == 1
+    assert int(st_cont_neg1["req_status"][1].item()) == 1
+    assert int(st_cont_neg1["req_error_code"][1].item()) == 0
+    assert int(st_cont_neg1["pos_cursor"][1].item()) == 9
+    assert int(st_cont_neg1["req_consumed_tokens"][1].item()) == 8
+
+    st_cont_owned = {k: v.clone() for k, v in st_valid.items()}
+    _prefill_req1(st_cont_owned, tok_list=[13, 14, 15], n_tok=3, feat_slot=1, row_gen=2)
+    assert int(st_cont_owned["prefill_sample_enabled"][0].item()) == 1
+    assert int(st_cont_owned["req_status"][1].item()) == 1
+    assert int(st_cont_owned["req_error_code"][1].item()) == 0
+    assert torch.equal(st_cont_owned["logits_buf"][0:1], st_cont_neg1["logits_buf"][0:1])
 
 
 def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
@@ -2058,7 +2338,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         device="cpu",
         max_ctx=max_ctx,
         prefill_seq_len=prefill_chunk,
-        dtype=torch.float32,
+        dtype=torch.bfloat16,
     )
     gen = torch.Generator().manual_seed(89)
     wave = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen, dtype=torch.float32) * 0.15
@@ -2070,6 +2350,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
 
     req_status = torch.tensor([1, 0, 1, 0], dtype=torch.int32)
     req_generation = torch.tensor([1, 0, 7, 0], dtype=torch.int64)
+    req_error_code = torch.zeros(record_slots, dtype=torch.int32)
     req_consumed_tokens = torch.zeros(record_slots, dtype=torch.int64)
     request_pending_token = torch.full((record_slots,), -1, dtype=torch.int64)
     pos_cursor = torch.zeros(record_slots, dtype=torch.int64)
@@ -2077,7 +2358,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
     has_audio_slot = torch.zeros(record_slots, dtype=torch.bool)
     cross_kv_k = torch.zeros(
         (feature_slots, cfg.decoder.num_hidden_layers, cfg.decoder.num_attention_heads, COHERE_MAX_ENCODER_FRAMES, cfg.decoder.head_dim),
-        dtype=torch.float32,
+        dtype=torch.bfloat16,
     )
     cross_kv_v = torch.zeros_like(cross_kv_k)
     cross_enc_lengths = torch.zeros(feature_slots, dtype=torch.int64)
@@ -2086,7 +2367,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
     cross_owner_gen = torch.full((feature_slots,), -1, dtype=torch.int64)
     self_kv_k = torch.zeros(
         (cfg.decoder.num_hidden_layers, record_slots, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
-        dtype=torch.float32,
+        dtype=torch.bfloat16,
     )
     self_kv_v = torch.zeros_like(self_kv_k)
     logits_buf = torch.zeros((record_slots, cfg.vocab_size), dtype=torch.float32)
@@ -2094,17 +2375,25 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
     last_step_force_eos = torch.zeros(record_slots, dtype=torch.bool)
     prefill_sample_enabled = torch.zeros((1,), dtype=torch.int32)
 
-    snap_self_kv_k = torch.zeros(
-        (cfg.decoder.num_hidden_layers, state_row_capacity, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
-        dtype=torch.float32,
+    state_storage = StateStorage.allocate(
+        cohere_state_layout(cfg, max_ctx=max_ctx),
+        state_row_capacity,
+        torch.device("cpu"),
     )
-    snap_self_kv_v = torch.zeros_like(snap_self_kv_k)
-    snap_pos_cursor = torch.zeros(state_row_capacity, dtype=torch.int64)
-    snap_consumed_tokens = torch.zeros(state_row_capacity, dtype=torch.int64)
-    snap_logits = torch.zeros((state_row_capacity, cfg.vocab_size), dtype=torch.float32)
-    snap_force_eos = torch.zeros(state_row_capacity, dtype=torch.bool)
-    snap_valid = torch.zeros(state_row_capacity, dtype=torch.bool)
-    snap_arange = torch.arange(state_row_capacity, dtype=torch.int64)
+    # Sentinel-fill null row 0 and sibling row 3; leave row 5 uncaptured (zeroed) for invalid-source check.
+    state_storage.backing[0].fill_(0x5A)
+    state_storage.backing[3].fill_(0x5A)
+    row0_before = state_storage.backing[0].clone()
+    row3_before = state_storage.backing[3].clone()
+    row5_before = state_storage.backing[5].clone()
+    memory_capacity = state_storage.memory_capacity
+    snap_self_kv_k = state_storage.region("self_kv_k")
+    snap_self_kv_v = state_storage.region("self_kv_v")
+    snap_pos_cursor = state_storage.region("pos_cursor").squeeze(1)
+    snap_consumed_tokens = state_storage.region("consumed_tokens").squeeze(1)
+    snap_logits = state_storage.region("last_step_logits")
+    snap_force_eos = state_storage.region("last_step_force_eos").squeeze(1)
+    snap_valid = state_storage.region("valid").squeeze(1)
     slot_arange = torch.arange(record_slots, dtype=torch.int64)
     row_arange_b = torch.arange(b, dtype=torch.int64)
 
@@ -2120,6 +2409,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         audio_live_rows=torch.tensor([1], dtype=torch.int32),
         req_status=req_status,
         req_generation=req_generation,
+        req_error_code=req_error_code,
         cross_kv_k=cross_kv_k,
         cross_kv_v=cross_kv_v,
         cross_enc_lengths=cross_enc_lengths,
@@ -2154,6 +2444,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         prefill_sample_enabled=prefill_sample_enabled,
         req_status=req_status,
         req_generation=req_generation,
+        req_error_code=req_error_code,
         req_consumed_tokens=req_consumed_tokens,
         request_pending_token=request_pending_token,
         pos_cursor=pos_cursor,
@@ -2183,7 +2474,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         record_slots=record_slots,
         state_row_capacity=state_row_capacity,
         row_arange_b=row_arange_b,
-        snap_arange=snap_arange,
+        slot_arange=slot_arange,
         row_slot_ids_b=torch.tensor([0, -1], dtype=torch.int32),
         row_generations_b=torch.tensor([1, 0], dtype=torch.int64),
         live_rows=torch.tensor([1], dtype=torch.int32),
@@ -2194,6 +2485,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         state_num_ops=torch.tensor([1], dtype=torch.int32),
         req_status=req_status,
         req_generation=req_generation,
+        req_error_code=req_error_code,
         req_consumed_tokens=req_consumed_tokens,
         self_kv_k=self_kv_k,
         self_kv_v=self_kv_v,
@@ -2207,13 +2499,79 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         snap_logits=snap_logits,
         snap_force_eos=snap_force_eos,
         snap_valid=snap_valid,
+        memory_capacity=memory_capacity,
     )
     assert bool(snap_valid[4].item()) is True
     assert int(snap_consumed_tokens[4].item()) == 5
     assert int(snap_pos_cursor[4].item()) == 6
-    assert torch.equal(snap_self_kv_k[:, 4], self_kv_k[:, 0])
-    assert torch.equal(snap_self_kv_v[:, 4], self_kv_v[:, 0])
+    assert torch.equal(snap_self_kv_k[4], self_kv_k[:, 0])
+    assert torch.equal(snap_self_kv_v[4], self_kv_v[:, 0])
     assert torch.equal(snap_logits[4:5], prefill_logits_0)
+    assert torch.equal(state_storage.backing[0], row0_before)
+    assert torch.equal(state_storage.backing[3], row3_before)
+    assert torch.equal(state_storage.backing[5], row5_before)
+
+    # 2b. Rejected snapshots preserve existing row 4 and report 64 + transfer_err.
+    row4_before = state_storage.backing[4].clone()
+    req_consumed_tokens[2] = 5
+    req_status[2] = 1
+    req_error_code[2] = 0
+    for snap_rows, snap_gens, snap_live, snap_reqs, snap_dsts, snap_ops, snap_exp, snap_n, expected_code in (
+        ([2, -1], [7, 0], 1, [2, -1], [4, -1], [0, 0], [99, -1], 1, 67),
+        ([2, -1], [7, 0], 1, [2, -1], [4, -1], [1, 0], [5, -1], 1, 65),
+        ([0, 2], [1, 7], 2, [0, 2], [4, 4], [0, 0], [5, 5], 2, 68),
+        ([2, -1], [7, 0], 1, [2, -1], [4, -1], [0, 0], [5, -1], 0, 69),
+    ):
+        req_status[0] = 1
+        req_error_code[0] = 0
+        req_status[2] = 1
+        req_error_code[2] = 0
+        _run_snapshot_step(
+            b=b,
+            record_slots=record_slots,
+            state_row_capacity=state_row_capacity,
+            row_arange_b=row_arange_b,
+            slot_arange=slot_arange,
+            row_slot_ids_b=torch.tensor(snap_rows, dtype=torch.int32),
+            row_generations_b=torch.tensor(snap_gens, dtype=torch.int64),
+            live_rows=torch.tensor([snap_live], dtype=torch.int32),
+            state_request_slots_b=torch.tensor(snap_reqs, dtype=torch.int64),
+            state_destination_slots_b=torch.tensor(snap_dsts, dtype=torch.int64),
+            state_operation_b=torch.tensor(snap_ops, dtype=torch.int32),
+            state_expected_consumed_b=torch.tensor(snap_exp, dtype=torch.int64),
+            state_num_ops=torch.tensor([snap_n], dtype=torch.int32),
+            req_status=req_status,
+            req_generation=req_generation,
+            req_error_code=req_error_code,
+            req_consumed_tokens=req_consumed_tokens,
+            self_kv_k=self_kv_k,
+            self_kv_v=self_kv_v,
+            pos_cursor=pos_cursor,
+            last_step_logits=last_step_logits,
+            last_step_force_eos=last_step_force_eos,
+            snap_self_kv_k=snap_self_kv_k,
+            snap_self_kv_v=snap_self_kv_v,
+            snap_pos_cursor=snap_pos_cursor,
+            snap_consumed_tokens=snap_consumed_tokens,
+            snap_logits=snap_logits,
+            snap_force_eos=snap_force_eos,
+            snap_valid=snap_valid,
+            memory_capacity=memory_capacity,
+        )
+        assert torch.equal(state_storage.backing[4], row4_before), expected_code
+        assert torch.equal(state_storage.backing[0], row0_before), expected_code
+        assert torch.equal(state_storage.backing[3], row3_before), expected_code
+        assert torch.equal(state_storage.backing[5], row5_before), expected_code
+        assert int(req_status[2].item()) == 3, expected_code
+        assert int(req_error_code[2].item()) == expected_code, expected_code
+        if expected_code == 68:
+            assert int(req_status[0].item()) == 3
+            assert int(req_error_code[0].item()) == 68
+    req_status[0] = 1
+    req_error_code[0] = 0
+    req_status[2] = 1
+    req_error_code[2] = 0
+    req_consumed_tokens[2] = 0
 
     # 3. Restore snapshot row 4 into live slot 2 (gen=7).
     errors_ok = torch.zeros(b, dtype=torch.int32)
@@ -2246,8 +2604,12 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         snap_logits=snap_logits,
         snap_force_eos=snap_force_eos,
         snap_valid=snap_valid,
+        memory_capacity=memory_capacity,
     )
     assert int(errors_ok[0].item()) == 0
+    assert torch.equal(state_storage.backing[0], row0_before)
+    assert torch.equal(state_storage.backing[3], row3_before)
+    assert torch.equal(state_storage.backing[5], row5_before)
     assert torch.equal(self_kv_k[:, 2], self_kv_k[:, 0])
     assert torch.equal(self_kv_v[:, 2], self_kv_v[:, 0])
     assert int(pos_cursor[2].item()) == 6
@@ -2255,11 +2617,16 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
     assert torch.equal(last_step_logits[2:3], prefill_logits_0)
     assert bool(has_audio_slot[2].item()) is False
 
-    # 4. Invalid restores (wrong expected_consumed or uncaptured row 5) set errors[0] != 0 and leave slot 2 untouched.
+    # 4. Invalid restores encode transfer errors in bits 8.. (64 + (err >> 8)) without mutating slot 2.
     slot2_k_before = self_kv_k[:, 2].clone()
     slot2_v_before = self_kv_v[:, 2].clone()
     slot2_logits_before = last_step_logits[2].clone()
-    for bad_src, bad_exp in ((4, 99), (5, 5)):
+    for adm_n, adm_slots, req_slots, srcs, ops, exps, cmd_n, expected_shift_err in (
+        (1, [2, -1], [2, -1], [4, -1], [0, 0], [99, -1], 1, 3),
+        (1, [2, -1], [2, -1], [4, -1], [1, 0], [5, -1], 1, 1),
+        (1, [2, -1], [2, -1], [5, -1], [0, 0], [5, -1], 1, 2),
+        (2, [2, 2], [2, 2], [4, 4], [0, 0], [5, 5], 2, 4),
+    ):
         errors_bad = torch.zeros(b, dtype=torch.int32)
         _run_restore_step(
             b=b,
@@ -2267,14 +2634,14 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
             state_row_capacity=state_row_capacity,
             row_arange_b=row_arange_b,
             slot_arange=slot_arange,
-            admission_count=torch.tensor([1], dtype=torch.int32),
-            admission_slots_b=torch.tensor([2, -1], dtype=torch.int32),
+            admission_count=torch.tensor([adm_n], dtype=torch.int32),
+            admission_slots_b=torch.tensor(adm_slots, dtype=torch.int32),
             errors_b=errors_bad,
-            state_request_slots_b=torch.tensor([2, -1], dtype=torch.int64),
-            state_source_slots_b=torch.tensor([bad_src, -1], dtype=torch.int64),
-            state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
-            state_expected_consumed_b=torch.tensor([bad_exp, -1], dtype=torch.int64),
-            state_num_ops=torch.tensor([1], dtype=torch.int32),
+            state_request_slots_b=torch.tensor(req_slots, dtype=torch.int64),
+            state_source_slots_b=torch.tensor(srcs, dtype=torch.int64),
+            state_operation_b=torch.tensor(ops, dtype=torch.int32),
+            state_expected_consumed_b=torch.tensor(exps, dtype=torch.int64),
+            state_num_ops=torch.tensor([cmd_n], dtype=torch.int32),
             req_consumed_tokens=req_consumed_tokens,
             self_kv_k=self_kv_k,
             self_kv_v=self_kv_v,
@@ -2290,8 +2657,12 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
             snap_logits=snap_logits,
             snap_force_eos=snap_force_eos,
             snap_valid=snap_valid,
+            memory_capacity=memory_capacity,
         )
-        assert int(errors_bad[0].item()) != 0, (bad_src, bad_exp)
+        assert int(errors_bad[0].item()) == (expected_shift_err << 8), expected_shift_err
+        assert 64 + (int(errors_bad[0].item()) >> 8) == 64 + expected_shift_err
+        assert torch.equal(state_storage.backing[0], row0_before)
+        assert torch.equal(state_storage.backing[5], row5_before)
         assert torch.equal(self_kv_k[:, 2], slot2_k_before)
         assert torch.equal(self_kv_v[:, 2], slot2_v_before)
         assert torch.equal(last_step_logits[2], slot2_logits_before)
@@ -2335,6 +2706,7 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
         audio_live_rows=torch.tensor([1], dtype=torch.int32),
         req_status=req_status,
         req_generation=req_generation,
+        req_error_code=req_error_code,
         cross_kv_k=cross_kv_k,
         cross_kv_v=cross_kv_v,
         cross_enc_lengths=cross_enc_lengths,
@@ -2372,6 +2744,450 @@ def test_snapshot_restore_audio_encode_resume_lifecycle(tmp_path: Path):
     assert int(sample_enabled_b[1].item()) == 0
     assert int(pos_cursor[2].item()) == 6
     assert int(req_consumed_tokens[2].item()) == 5
+
+
+@pytest.mark.parametrize(
+    ("max_ctx", "prefill_chunk", "prompt_chunks", "expected_consumed"),
+    [
+        (64, 16, [[7, 4, 5, 10, 12]], 5),
+        (128, 64, [list(range(2, 34)), list(range(34, 66))], 64),
+    ],
+)
+def test_state_pool_transferable_offload_and_relocation(
+    tmp_path: Path,
+    max_ctx: int,
+    prefill_chunk: int,
+    prompt_chunks: list[list[int]],
+    expected_consumed: int,
+):
+    cfg = replace(_tiny_config(), max_length=max_ctx)
+    ckpt_dir = _save_synthetic_safetensors(tmp_path / f"transfer_{max_ctx}", cfg)
+    record_slots = 4
+    state_row_capacity = 7
+    feature_slots = 4
+    b = 2
+    encoder, decoder, _ = load_cohere_transcribe_2_from_safetensors(
+        ckpt_dir,
+        cfg,
+        device="cpu",
+        max_ctx=max_ctx,
+        prefill_seq_len=prefill_chunk,
+        dtype=torch.bfloat16,
+    )
+    gen_a = torch.Generator().manual_seed(101)
+    gen_b = torch.Generator().manual_seed(202)
+    wave_a = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen_a, dtype=torch.float32) * 0.15
+    wave_b = torch.randn((1, COHERE_MAX_SAMPLES), generator=gen_b, dtype=torch.float32) * 0.25
+    mem_a, enc_len_a = encoder(wave_a, torch.tensor([1_600], dtype=torch.int32))
+    mem_b, enc_len_b = encoder(wave_b, torch.tensor([3_200], dtype=torch.int32))
+    ck_a, cv_a = decoder.project_cross_kv(mem_a)
+    ck_b, cv_b = decoder.project_cross_kv(mem_b)
+
+    eos_only_logits = torch.full((record_slots, cfg.vocab_size), -float("inf"), dtype=torch.float32)
+    eos_only_logits[:, cfg.eos_token_id] = 0.0
+    decoder_start_token = torch.tensor([cfg.decoder_start_token_id], dtype=torch.int64)
+
+    req_status = torch.tensor([1, 1, 1, 1], dtype=torch.int32)
+    req_generation = torch.tensor([1, 11, 2, 13], dtype=torch.int64)
+    req_error_code = torch.zeros(record_slots, dtype=torch.int32)
+    req_consumed_tokens = torch.zeros(record_slots, dtype=torch.int64)
+    request_pending_token = torch.full((record_slots,), -1, dtype=torch.int64)
+    pos_cursor = torch.zeros(record_slots, dtype=torch.int64)
+    active_audio_slot = torch.zeros(record_slots, dtype=torch.int64)
+    has_audio_slot = torch.zeros(record_slots, dtype=torch.bool)
+    cross_kv_k = torch.zeros(
+        (feature_slots, cfg.decoder.num_hidden_layers, cfg.decoder.num_attention_heads, COHERE_MAX_ENCODER_FRAMES, cfg.decoder.head_dim),
+        dtype=torch.bfloat16,
+    )
+    cross_kv_v = torch.zeros_like(cross_kv_k)
+    cross_enc_lengths = torch.zeros(feature_slots, dtype=torch.int64)
+    cross_audio_valid = torch.zeros(feature_slots, dtype=torch.bool)
+    cross_owner_slot = torch.full((feature_slots,), -1, dtype=torch.int64)
+    cross_owner_gen = torch.full((feature_slots,), -1, dtype=torch.int64)
+    self_kv_k = torch.zeros(
+        (cfg.decoder.num_hidden_layers, record_slots, cfg.decoder.num_key_value_heads, max_ctx + 1, cfg.decoder.head_dim),
+        dtype=torch.bfloat16,
+    )
+    self_kv_v = torch.zeros_like(self_kv_k)
+    logits_buf = torch.zeros((record_slots, cfg.vocab_size), dtype=torch.float32)
+    last_step_logits = torch.zeros((record_slots, cfg.vocab_size), dtype=torch.float32)
+    last_step_force_eos = torch.zeros(record_slots, dtype=torch.bool)
+    prefill_sample_enabled = torch.zeros((1,), dtype=torch.int32)
+
+    state_storage = StateStorage.allocate(
+        cohere_state_layout(cfg, max_ctx=max_ctx),
+        state_row_capacity,
+        torch.device("cpu"),
+    )
+    # Seed null row 0 and unrelated snapshot row 5 with sentinel bytes to verify isolation.
+    state_storage.backing[0].fill_(0x5A)
+    state_storage.backing[5].fill_(0x5A)
+    row0_before = state_storage.backing[0].clone()
+    row5_before = state_storage.backing[5].clone()
+    memory_capacity = state_storage.memory_capacity
+
+    snap_self_kv_k = state_storage.region("self_kv_k")
+    snap_self_kv_v = state_storage.region("self_kv_v")
+    snap_pos_cursor = state_storage.region("pos_cursor").squeeze(1)
+    snap_consumed_tokens = state_storage.region("consumed_tokens").squeeze(1)
+    snap_logits = state_storage.region("last_step_logits")
+    snap_force_eos = state_storage.region("last_step_force_eos").squeeze(1)
+    snap_valid = state_storage.region("valid").squeeze(1)
+    slot_arange = torch.arange(record_slots, dtype=torch.int64)
+    row_arange_b = torch.arange(b, dtype=torch.int64)
+
+    def _prefill_clip(
+        req_slot: int,
+        req_gen: int,
+        feat_slot: int,
+        ck,
+        cv,
+        enc_len,
+        chunks: list[list[int]],
+    ) -> torch.Tensor:
+        _commit_audio_encode_state(
+            ck=ck,
+            cv=cv,
+            valid_enc_frames=enc_len,
+            audio_length=torch.tensor([16_000], dtype=torch.int32),
+            audio_slot=torch.tensor([req_slot], dtype=torch.int32),
+            audio_generation=torch.tensor([req_gen], dtype=torch.int64),
+            audio_feature_slot=torch.tensor([feat_slot], dtype=torch.int32),
+            audio_live_rows=torch.tensor([1], dtype=torch.int32),
+            req_status=req_status,
+            req_generation=req_generation,
+            req_error_code=req_error_code,
+            cross_kv_k=cross_kv_k,
+            cross_kv_v=cross_kv_v,
+            cross_enc_lengths=cross_enc_lengths,
+            cross_audio_valid=cross_audio_valid,
+            cross_owner_slot=cross_owner_slot,
+            cross_owner_gen=cross_owner_gen,
+            active_audio_slot=active_audio_slot,
+            has_audio_slot=has_audio_slot,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+        )
+        for chunk_idx, chunk in enumerate(chunks):
+            t = torch.zeros(prefill_chunk, dtype=torch.int32)
+            t[: len(chunk)] = torch.tensor(chunk, dtype=torch.int32)
+            _run_prefill_step(
+                text_decoder=decoder,
+                decoder_start_token=decoder_start_token,
+                decoder_start_token_id=cfg.decoder_start_token_id,
+                max_length=cfg.max_length,
+                max_ctx=max_ctx,
+                prefill_chunk=prefill_chunk,
+                prefill_seq_len=prefill_chunk,
+                vocab=cfg.vocab_size,
+                record_slots=record_slots,
+                feature_slots=feature_slots,
+                row_slot_ids=torch.tensor([req_slot, 0, 0, 0], dtype=torch.int32),
+                row_generations=torch.tensor([req_gen, 0, 0, 0], dtype=torch.int64),
+                live_rows=torch.tensor([1], dtype=torch.int32),
+                token_ids=t,
+                query_lengths=torch.tensor([len(chunk), 1, 1, 1], dtype=torch.int32),
+                audio_feature_slots=torch.tensor(
+                    [feat_slot if chunk_idx == 0 else -1, 0, 0, 0],
+                    dtype=torch.int32,
+                ),
+                sample_enabled=torch.tensor([1, 0, 0, 0], dtype=torch.int32),
+                prefill_sample_enabled=prefill_sample_enabled,
+                req_status=req_status,
+                req_generation=req_generation,
+                req_error_code=req_error_code,
+                req_consumed_tokens=req_consumed_tokens,
+                request_pending_token=request_pending_token,
+                pos_cursor=pos_cursor,
+                active_audio_slot=active_audio_slot,
+                has_audio_slot=has_audio_slot,
+                cross_kv_k=cross_kv_k,
+                cross_kv_v=cross_kv_v,
+                cross_enc_lengths=cross_enc_lengths,
+                cross_audio_valid=cross_audio_valid,
+                cross_owner_slot=cross_owner_slot,
+                cross_owner_gen=cross_owner_gen,
+                self_kv_k=self_kv_k,
+                self_kv_v=self_kv_v,
+                eos_only_logits=eos_only_logits,
+                logits_buf=logits_buf,
+                last_step_logits=last_step_logits,
+                last_step_force_eos=last_step_force_eos,
+            )
+            assert int(prefill_sample_enabled[0].item()) == 1
+        return logits_buf[0:1].clone()
+
+    # Use distinct prompt tokens of identical length so self-KV and logits both differ.
+    prompt_chunks_b = [
+        [2 + ((tok + 7) % (cfg.vocab_size - 2)) for tok in chunk]
+        for chunk in prompt_chunks
+    ]
+    logits_a = _prefill_clip(0, 1, 0, ck_a, cv_a, enc_len_a, prompt_chunks)
+    logits_b = _prefill_clip(2, 2, 1, ck_b, cv_b, enc_len_b, prompt_chunks_b)
+    assert not torch.equal(logits_a, logits_b)
+    k_a = self_kv_k[:, 0].clone()
+    v_a = self_kv_v[:, 0].clone()
+    assert not torch.equal(k_a, self_kv_k[:, 2])
+    assert int(req_consumed_tokens[0].item()) == expected_consumed
+    assert int(req_consumed_tokens[2].item()) == expected_consumed
+
+    # Snapshot Clip A into row 4 and copy only the declared raw uint8 row bytes.
+    _run_snapshot_step(
+        b=b,
+        record_slots=record_slots,
+        state_row_capacity=state_row_capacity,
+        row_arange_b=row_arange_b,
+        slot_arange=slot_arange,
+        row_slot_ids_b=torch.tensor([0, -1], dtype=torch.int32),
+        row_generations_b=torch.tensor([1, 0], dtype=torch.int64),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        state_request_slots_b=torch.tensor([0, -1], dtype=torch.int64),
+        state_destination_slots_b=torch.tensor([4, -1], dtype=torch.int64),
+        state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
+        state_expected_consumed_b=torch.tensor([expected_consumed, -1], dtype=torch.int64),
+        state_num_ops=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        req_consumed_tokens=req_consumed_tokens,
+        self_kv_k=self_kv_k,
+        self_kv_v=self_kv_v,
+        pos_cursor=pos_cursor,
+        last_step_logits=last_step_logits,
+        last_step_force_eos=last_step_force_eos,
+        snap_self_kv_k=snap_self_kv_k,
+        snap_self_kv_v=snap_self_kv_v,
+        snap_pos_cursor=snap_pos_cursor,
+        snap_consumed_tokens=snap_consumed_tokens,
+        snap_logits=snap_logits,
+        snap_force_eos=snap_force_eos,
+        snap_valid=snap_valid,
+        memory_capacity=memory_capacity,
+    )
+    saved_a_bytes = state_storage.backing[4].clone()
+
+    # Evict row 4 by overwriting it with Clip B.
+    _run_snapshot_step(
+        b=b,
+        record_slots=record_slots,
+        state_row_capacity=state_row_capacity,
+        row_arange_b=row_arange_b,
+        slot_arange=slot_arange,
+        row_slot_ids_b=torch.tensor([2, -1], dtype=torch.int32),
+        row_generations_b=torch.tensor([2, 0], dtype=torch.int64),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        state_request_slots_b=torch.tensor([2, -1], dtype=torch.int64),
+        state_destination_slots_b=torch.tensor([4, -1], dtype=torch.int64),
+        state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
+        state_expected_consumed_b=torch.tensor([expected_consumed, -1], dtype=torch.int64),
+        state_num_ops=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        req_consumed_tokens=req_consumed_tokens,
+        self_kv_k=self_kv_k,
+        self_kv_v=self_kv_v,
+        pos_cursor=pos_cursor,
+        last_step_logits=last_step_logits,
+        last_step_force_eos=last_step_force_eos,
+        snap_self_kv_k=snap_self_kv_k,
+        snap_self_kv_v=snap_self_kv_v,
+        snap_pos_cursor=snap_pos_cursor,
+        snap_consumed_tokens=snap_consumed_tokens,
+        snap_logits=snap_logits,
+        snap_force_eos=snap_force_eos,
+        snap_valid=snap_valid,
+        memory_capacity=memory_capacity,
+    )
+    assert not torch.equal(state_storage.backing[4], saved_a_bytes)
+
+    # Restore from both (a) reused slot 4 and (b) relocated slot 6 after clearing all live state.
+    for dst_snap_row, target_slot, target_gen, feat_slot in (
+        (4, 1, 11, 2),
+        (6, 3, 13, 3),
+    ):
+        state_storage.backing[dst_snap_row].copy_(saved_a_bytes)
+        self_kv_k.zero_()
+        self_kv_v.zero_()
+        pos_cursor.zero_()
+        req_consumed_tokens.zero_()
+        last_step_logits.zero_()
+        last_step_force_eos.zero_()
+        active_audio_slot.zero_()
+        has_audio_slot.zero_()
+
+        errors = torch.zeros(b, dtype=torch.int32)
+        _run_restore_step(
+            b=b,
+            record_slots=record_slots,
+            state_row_capacity=state_row_capacity,
+            row_arange_b=row_arange_b,
+            slot_arange=slot_arange,
+            admission_count=torch.tensor([1], dtype=torch.int32),
+            admission_slots_b=torch.tensor([target_slot, -1], dtype=torch.int32),
+            errors_b=errors,
+            state_request_slots_b=torch.tensor([target_slot, -1], dtype=torch.int64),
+            state_source_slots_b=torch.tensor([dst_snap_row, -1], dtype=torch.int64),
+            state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
+            state_expected_consumed_b=torch.tensor([expected_consumed, -1], dtype=torch.int64),
+            state_num_ops=torch.tensor([1], dtype=torch.int32),
+            req_consumed_tokens=req_consumed_tokens,
+            self_kv_k=self_kv_k,
+            self_kv_v=self_kv_v,
+            pos_cursor=pos_cursor,
+            active_audio_slot=active_audio_slot,
+            has_audio_slot=has_audio_slot,
+            last_step_logits=last_step_logits,
+            last_step_force_eos=last_step_force_eos,
+            snap_self_kv_k=snap_self_kv_k,
+            snap_self_kv_v=snap_self_kv_v,
+            snap_pos_cursor=snap_pos_cursor,
+            snap_consumed_tokens=snap_consumed_tokens,
+            snap_logits=snap_logits,
+            snap_force_eos=snap_force_eos,
+            snap_valid=snap_valid,
+            memory_capacity=memory_capacity,
+        )
+        assert int(errors[0].item()) == 0
+        assert torch.equal(self_kv_k[:, target_slot], k_a)
+        assert torch.equal(self_kv_v[:, target_slot], v_a)
+        assert int(pos_cursor[target_slot].item()) == expected_consumed + 1
+        assert int(req_consumed_tokens[target_slot].item()) == expected_consumed
+        assert torch.equal(last_step_logits[target_slot : target_slot + 1], logits_a)
+
+        _commit_audio_encode_state(
+            ck=ck_a,
+            cv=cv_a,
+            valid_enc_frames=enc_len_a,
+            audio_length=torch.tensor([16_000], dtype=torch.int32),
+            audio_slot=torch.tensor([target_slot], dtype=torch.int32),
+            audio_generation=torch.tensor([target_gen], dtype=torch.int64),
+            audio_feature_slot=torch.tensor([feat_slot], dtype=torch.int32),
+            audio_live_rows=torch.tensor([1], dtype=torch.int32),
+            req_status=req_status,
+            req_generation=req_generation,
+            req_error_code=req_error_code,
+            cross_kv_k=cross_kv_k,
+            cross_kv_v=cross_kv_v,
+            cross_enc_lengths=cross_enc_lengths,
+            cross_audio_valid=cross_audio_valid,
+            cross_owner_slot=cross_owner_slot,
+            cross_owner_gen=cross_owner_gen,
+            active_audio_slot=active_audio_slot,
+            has_audio_slot=has_audio_slot,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+        )
+        logits_out = torch.zeros((b, cfg.vocab_size), dtype=torch.float32)
+        sample_enabled_out = torch.zeros(b, dtype=torch.int32)
+        _run_resume_step(
+            b=b,
+            record_slots=record_slots,
+            feature_slots=feature_slots,
+            rows_idx=row_arange_b,
+            row_slot_ids_b=torch.tensor([target_slot, -1], dtype=torch.int32),
+            row_generations_b=torch.tensor([target_gen, 0], dtype=torch.int64),
+            live_rows=torch.tensor([1], dtype=torch.int32),
+            req_status=req_status,
+            req_generation=req_generation,
+            active_audio_slot=active_audio_slot,
+            has_audio_slot=has_audio_slot,
+            cross_owner_slot=cross_owner_slot,
+            cross_owner_gen=cross_owner_gen,
+            cross_audio_valid=cross_audio_valid,
+            last_step_logits=last_step_logits,
+            last_step_force_eos=last_step_force_eos,
+            eos_only_logits_b=eos_only_logits[:b],
+            logits_b=logits_out,
+            sample_enabled_b=sample_enabled_out,
+        )
+        assert int(sample_enabled_out[0].item()) == 1
+        assert torch.equal(logits_out[0:1], logits_a)
+        assert not torch.equal(logits_out[0:1], logits_b)
+        assert torch.equal(state_storage.backing[0], row0_before)
+        assert torch.equal(state_storage.backing[5], row5_before)
+
+    # Reduced runtime memory_capacity (5 backed rows out of 7 declared) rejects row 5
+    # on both snapshot (error 66) and restore (2 << 8) while leaving rows 0, 5, and 6 untouched.
+    limited_capacity = torch.tensor([5, 64], dtype=torch.int64)
+    row6_before = state_storage.backing[6].clone()
+    req_status[0] = 1
+    req_error_code[0] = 0
+    req_consumed_tokens[0] = expected_consumed
+    _run_snapshot_step(
+        b=b,
+        record_slots=record_slots,
+        state_row_capacity=state_row_capacity,
+        row_arange_b=row_arange_b,
+        slot_arange=slot_arange,
+        row_slot_ids_b=torch.tensor([0, -1], dtype=torch.int32),
+        row_generations_b=torch.tensor([1, 0], dtype=torch.int64),
+        live_rows=torch.tensor([1], dtype=torch.int32),
+        state_request_slots_b=torch.tensor([0, -1], dtype=torch.int64),
+        state_destination_slots_b=torch.tensor([5, -1], dtype=torch.int64),
+        state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
+        state_expected_consumed_b=torch.tensor([expected_consumed, -1], dtype=torch.int64),
+        state_num_ops=torch.tensor([1], dtype=torch.int32),
+        req_status=req_status,
+        req_generation=req_generation,
+        req_error_code=req_error_code,
+        req_consumed_tokens=req_consumed_tokens,
+        self_kv_k=self_kv_k,
+        self_kv_v=self_kv_v,
+        pos_cursor=pos_cursor,
+        last_step_logits=last_step_logits,
+        last_step_force_eos=last_step_force_eos,
+        snap_self_kv_k=snap_self_kv_k,
+        snap_self_kv_v=snap_self_kv_v,
+        snap_pos_cursor=snap_pos_cursor,
+        snap_consumed_tokens=snap_consumed_tokens,
+        snap_logits=snap_logits,
+        snap_force_eos=snap_force_eos,
+        snap_valid=snap_valid,
+        memory_capacity=limited_capacity,
+    )
+    assert int(req_status[0].item()) == 3
+    assert int(req_error_code[0].item()) == 66
+    assert torch.equal(state_storage.backing[0], row0_before)
+    assert torch.equal(state_storage.backing[5], row5_before)
+    assert torch.equal(state_storage.backing[6], row6_before)
+
+    errors_limited = torch.zeros(b, dtype=torch.int32)
+    _run_restore_step(
+        b=b,
+        record_slots=record_slots,
+        state_row_capacity=state_row_capacity,
+        row_arange_b=row_arange_b,
+        slot_arange=slot_arange,
+        admission_count=torch.tensor([1], dtype=torch.int32),
+        admission_slots_b=torch.tensor([1, -1], dtype=torch.int32),
+        errors_b=errors_limited,
+        state_request_slots_b=torch.tensor([1, -1], dtype=torch.int64),
+        state_source_slots_b=torch.tensor([5, -1], dtype=torch.int64),
+        state_operation_b=torch.tensor([0, 0], dtype=torch.int32),
+        state_expected_consumed_b=torch.tensor([expected_consumed, -1], dtype=torch.int64),
+        state_num_ops=torch.tensor([1], dtype=torch.int32),
+        req_consumed_tokens=req_consumed_tokens,
+        self_kv_k=self_kv_k,
+        self_kv_v=self_kv_v,
+        pos_cursor=pos_cursor,
+        active_audio_slot=active_audio_slot,
+        has_audio_slot=has_audio_slot,
+        last_step_logits=last_step_logits,
+        last_step_force_eos=last_step_force_eos,
+        snap_self_kv_k=snap_self_kv_k,
+        snap_self_kv_v=snap_self_kv_v,
+        snap_pos_cursor=snap_pos_cursor,
+        snap_consumed_tokens=snap_consumed_tokens,
+        snap_logits=snap_logits,
+        snap_force_eos=snap_force_eos,
+        snap_valid=snap_valid,
+        memory_capacity=limited_capacity,
+    )
+    assert int(errors_limited[0].item()) == (2 << 8)
+    assert torch.equal(state_storage.backing[0], row0_before)
+    assert torch.equal(state_storage.backing[5], row5_before)
+    assert torch.equal(state_storage.backing[6], row6_before)
 
 
 def test_extract_mel_short_audio_signal_threshold(tmp_path: Path):
