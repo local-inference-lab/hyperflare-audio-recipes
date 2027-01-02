@@ -11,7 +11,7 @@ runtime.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 
 from ignition.components.capacity import batch_capacities
@@ -23,7 +23,12 @@ from ignition.declaration import (
     SamplingDefaults,
     SamplingRange,
 )
-from ignition.parameters import RecipeParameters
+from ignition.parameters import (
+    ParameterContext,
+    ParameterScope,
+    RecipeParameters,
+    param,
+)
 
 COHERE_SAMPLE_RATE = 16_000
 COHERE_CHANNELS = 1
@@ -164,9 +169,20 @@ class CohereTranscribe2Parameters(RecipeParameters):
         metadata=RecipeParameters.__dataclass_fields__["max_concurrency"].metadata,
     )
     max_concurrency_limit: int = MAX_CONCURRENCY_LIMIT
-    prefill_chunk: int = field(
-        default=PREFILL_CHUNK_TOKENS,
-        metadata=RecipeParameters.__dataclass_fields__["prefill_chunk"].metadata,
+    prefill_chunk: int = param(
+        PREFILL_CHUNK_TOKENS,
+        flag="--prefill-chunk-size",
+        group="capacity and compression",
+        metavar="N",
+        value_type=int,
+        min_value=PAGE_TOKENS,
+        max_value=MAX_PREFILL_CHUNK_TOKENS,
+        multiple_of=PAGE_TOKENS,
+        manifest_key="prefill_chunk",
+        scope=ParameterScope.DEPLOYMENT,
+        repro_always=True,
+        bare_default_label="see MODEL --help",
+        help="most prompt tokens per prefill step",
     )
 
     def __post_init__(self) -> None:
@@ -195,6 +211,16 @@ class CohereTranscribe2Parameters(RecipeParameters):
                 f"prefill_chunk must be a multiple of {PAGE_TOKENS} in "
                 f"[{PAGE_TOKENS}, {MAX_PREFILL_CHUNK_TOKENS}], got {self.prefill_chunk!r}"
             )
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        """Scale graph capture pool estimate with concurrency, prefill chunk, and variant."""
+        is_2b = context.recipe is not None and context.recipe.name == "cohere_transcribe_2_2b"
+        per_stream_pool = (24 if is_2b else 12) * 1024 * 1024
+        prefill_extra = ((self.prefill_chunk - PAGE_TOKENS) // PAGE_TOKENS) * 32 * 1024 * 1024
+        return replace(
+            costs,
+            graph_bytes=costs.graph_bytes + self.max_concurrency * per_stream_pool + prefill_extra,
+        )
 
 
 def prepare(
@@ -294,11 +320,12 @@ def _make_recipe(
         ranks=MappingProxyType(
             {
                 1: RankCosts(
-                    state_row_bytes=self_kv_slot_bytes + 128 * 1024,
+                    # Live self-KV plus snapshot self-KV row, per-row/snapshot logits, and state.
+                    state_row_bytes=2 * self_kv_slot_bytes + 512 * 1024,
                     # Exact nominal kv_pages allocation stride in bootstrap.py.
                     page_bytes=1024,
-                    # Fixed cross-KV cache plus CUDA graph capture pool and static audio buffers.
-                    graph_bytes=cross_kv_fixed_bytes + 256 * 1024 * 1024,
+                    # Fixed cross-KV cache plus base CUDA graph capture pool and static audio buffers.
+                    graph_bytes=cross_kv_fixed_bytes + 320 * 1024 * 1024,
                 )
             }
         ),

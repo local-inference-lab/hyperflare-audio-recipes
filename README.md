@@ -42,6 +42,8 @@ Serve the exported core with the native `flare` binary from
 
 ```sh
 flare run CORE
+# Exported cores also support lowering runtime concurrency via:
+# flare run CORE --max-concurrency N   # 1..=exported concurrency, with prefix-cache snapshot/restore
 ```
 
 ### Cohere Transcribe 2 transcription requests
